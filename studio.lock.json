@@ -1,0 +1,60 @@
+{
+  "archives": {
+    "DPF": {
+      "bytes": 3610882,
+      "file": "DPF.zip",
+      "sha256": "06ebc9c9a774d622167652f0b562d0f88a52eff846db4e5e6f3b5aaeb662c5c9",
+      "url": "https://codeload.github.com/DISTRHO/DPF/zip/4238e1c7f0351bbe488d79f0899c540543ac7583"
+    },
+    "Dragonfly": {
+      "bytes": 22447365,
+      "file": "dragonfly-reverb-3.2.10-win64.zip",
+      "sha256": "ca5f35f9dcd9a33f06490d3c92f04061a1a798cb81257d5ca5851bdda0824c66",
+      "url": "https://github.com/michaelwillis/dragonfly-reverb/releases/download/3.2.10/dragonfly-reverb-3.2.10-win64.zip"
+    },
+    "LMMS": {
+      "bytes": 36829951,
+      "file": "lmms-1.2.2-win64.exe",
+      "sha256": "5f20af1d782468507417d0785826b1f064fadba88ed1691e2def269922ace56b",
+      "url": "https://github.com/LMMS/lmms/releases/download/v1.2.2/lmms-1.2.2-win64.exe"
+    },
+    "acoustic": {
+      "bytes": 567202087,
+      "file": "studio-acoustic-v1.zip",
+      "sha256": "bb72789ed071e986bc3d000351eab7b5bff0e1548ce4a9bebeadc78deb594683"
+    },
+    "banks": {
+      "bytes": 754667167,
+      "file": "studio-banks-v1.zip",
+      "sha256": "30cc2b117ac5276bd283de9becf4af54c91e5eac0f76d14d0a81ca294607c738"
+    },
+    "instruments": {
+      "bytes": 382813544,
+      "file": "studio-instruments-v1.zip",
+      "sha256": "c105d461b5b7f400c4ad9e73a84b44a941674938c2ceeae2b8b75bd3d02dc058"
+    },
+    "sfizz": {
+      "bytes": 8286178,
+      "file": "sfizz-1.2.3-win64.zip",
+      "sha256": "7431cbe9b7f2e71a9ff4b12fbbe82c766dbf75b1eedecca627e7506cb06a9fcc",
+      "url": "https://github.com/sfztools/sfizz/releases/download/1.2.3/sfizz-1.2.3-win64.zip"
+    },
+    "sources": {
+      "bytes": 310194339,
+      "file": "studio-sources-v1.zip",
+      "sha256": "cbab7461873623b586a9a5ea2c6a04c8965a2d72afeb3a734483fe57da8414d0"
+    }
+  },
+  "tag": "studio-win64-v1",
+  "voices": {
+    "Axle": "6407e8bcd6da3903de59d4d764f8e7941336460f4b63739f4e13f337aaac02d4",
+    "Breaker": "3342db4c6f293bb451bd2a2d525b17c774081ffe2b5ded3e4b16ca591ec476e8",
+    "Cedar": "bd4294576a31082ee188f541ea48afe96a7ee7dfc22ee3d49ad440998c51e37e",
+    "Copper": "3fd81f066a572538a372c8d1076a7136457b9fd53f2007cba6d948b0718978f1",
+    "Lark": "e659cc8d44cd7c1282324bc62d546b75cd1d74546e0931ec55ca7c85a1fc7a1b",
+    "Maple": "8a259c006b564c4f653f15b2f95dd76f9f51587d15c6622a67a991047ae7d843",
+    "Pipit": "e5060f07ad4f6eae9c5fa9ea7fbc2a463894be407c83cd572fe27d6a15cb8cd3",
+    "Walnut": "97ea64eef708dbd06a0ad82fea0a182659f779ceda1942f65ac64758fbe9dfd0",
+    "Willow": "0e58775f18116b3d88d13b3887ed3ad298c7521556522f3f8a193bc44dca9114"
+  }
+}

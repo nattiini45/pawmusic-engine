@@ -1,0 +1,105 @@
+{
+  "sfizz": {
+    "url": "https://github.com/sfztools/sfizz/releases/download/1.2.3/sfizz-1.2.3-win64.zip",
+    "sha256": "7431cbe9b7f2e71a9ff4b12fbbe82c766dbf75b1eedecca627e7506cb06a9fcc",
+    "bytes": 8286178
+  },
+  "Dragonfly": {
+    "url": "https://github.com/michaelwillis/dragonfly-reverb/releases/download/3.2.10/dragonfly-reverb-3.2.10-win64.zip",
+    "sha256": "ca5f35f9dcd9a33f06490d3c92f04061a1a798cb81257d5ca5851bdda0824c66",
+    "bytes": 22447365
+  },
+  "Piano": {
+    "url": "https://freepats.zenvoid.org/Piano/UprightPianoKW/UprightPianoKW-SFZ-20220221.7z",
+    "sha256": "40d68616b4628c96eb1cdc79c07526311d387894b263de274693483864651b11",
+    "bytes": 72182294
+  },
+  "Guitar": {
+    "url": "https://freepats.zenvoid.org/Guitar/SpanishClassicalGuitar/SpanishClassicalGuitar-SFZ-20190618.7z",
+    "sha256": "ef2fb7de0cc0ab561c4ebc28494f3fc2962596e4f32f16d6c96b8a385c7c098b",
+    "bytes": 7262494
+  },
+  "Electric": {
+    "url": "https://github.com/freepats/electric-guitar-FSBS-direct/releases/download/2022-09-11/EGuitarFSBS-direct-SFZ+WAV-20220911.7z",
+    "sha256": "5aedb789d108f85d2c76f0b74eae100439eac939a863f6fe870fee11cf5ab467",
+    "bytes": 160785601
+  },
+  "LMMS": {
+    "url": "https://github.com/LMMS/lmms/releases/tag/v1.2.2",
+    "sha256": "5f20af1d782468507417d0785826b1f064fadba88ed1691e2def269922ace56b"
+  },
+  "Emilyguitar": {
+    "url": "https://github.com/sfzinstruments/karoryfer.emilyguitar/releases/download/v1.001/Karoryfer.Emilyguitar.v1.001.zip",
+    "sha256": "ffef3b28972763820bee73660a25cf47ea6e13b184342fd5d325a5631598cacb"
+  },
+  "DPF": {
+    "url": "https://github.com/DISTRHO/DPF",
+    "commit": "4238e1c7f0351bbe488d79f0899c540543ac7583"
+  },
+  "VSCO": {
+    "url": "https://github.com/sgossner/VSCO-2-CE",
+    "commit": "6dd651d55dde97fd4028699be9d4481f26917891"
+  },
+  "Supermassive": {
+    "url": "https://valhalladsp.com/shop/reverb/valhalla-supermassive/",
+    "version": "4.0.0",
+    "sha256": "18d8c30b5168ef50e7430b2abcf07a4afd0a530ee66d99f1735d6b6cc6aed9c4"
+  },
+  "Airwindows": {
+    "url": "https://github.com/airwindows/airwindows/blob/6d87013e5091dbc907af7d62ab9451c0afb44b6e/plugins/WinVST/Cabs/CabsProc.cpp",
+    "sha256": "a53bb79267be426263c354b91ab9afee51ae7fcd7147006d120e1391ec91e16f"
+  },
+  "MetaNylonGuitar": {
+    "url": "https://github.com/facebookincubator/Meta-open-sound",
+    "path": "systems/instruments/meta-nylon-guitar",
+    "licence": "CC0-1.0",
+    "files": 348,
+    "sha256sums_file": "f6a9501f664689c16503696d55d7303247dc20d65ebb1de1d2a395b28e6d54ec"
+  },
+  "FingerBassYR": {
+    "url": "https://freepats.zenvoid.org/",
+    "version": "2019-09-30",
+    "licence": "CC0-1.0",
+    "note": "Finger Bass YR and Picked Bass YR, sampled by Andrea Biasior from a Yamaha RBX; every file is pinned in locks/acoustic-v1.lock.json"
+  },
+  "VCSLRecorder": {
+    "url": "https://github.com/sgossner/VCSL",
+    "commit": "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e",
+    "path": "Aerophones/Edge-blown Aerophones/Baroque Tenor Recorder",
+    "licence": "CC0-1.0"
+  },
+  "VSCOFlute": {
+    "url": "https://github.com/sgossner/VSCO-2-CE",
+    "commit": "440300901dfe9275fd84e0b7763af1f8443ae62e",
+    "path": "Woodwinds/Flute",
+    "licence": "CC0-1.0"
+  },
+  "Shinyguitar": {
+    "url": "https://github.com/sfzinstruments/karoryfer.shinyguitar",
+    "commit": "57243cca85277dbcc120ce17c6178032f93c80f3",
+    "path": "Samples/electric",
+    "licence": "CC0-1.0",
+    "lock": "plugins/Breaker/samples.json"
+  },
+  "SFXKit": {
+    "url": "https://github.com/wyzowl/sfx-kit",
+    "commit": "92780e7ab0cdfb557497a988089c47f46e8c7412",
+    "licence": "CC0-1.0",
+    "catalogue": "sounds.json",
+    "sha256_lf": "67f4debfc7077d15391a896bac71a5d12c5c596dc194564e6054a844a98c9726"
+  },
+  "IxoxFlute": {
+    "url": "https://github.com/sfzinstruments/Ixox.Flute",
+    "commit": "0cc54468bb0d2d9b32921958585caad65ba8df21",
+    "licence": "CC-BY-4.0",
+    "lock": "locks/Ixox.source.json",
+    "path": "Ixox Flute.sfz"
+  },
+  "Swagbass": {
+    "url": "https://github.com/sfzinstruments/karoryfer.swagbass",
+    "commit": "9d10fcae71af1975988ddecd5af1c95d372c7355",
+    "path": "notes",
+    "licence": "CC0-1.0",
+    "lock": "plugins/Axle/samples.json"
+  }
+}

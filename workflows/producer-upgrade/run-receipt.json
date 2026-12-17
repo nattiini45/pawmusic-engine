@@ -1,0 +1,152 @@
+{
+  "scope": "Producer upgrade / technical probes, not a listening decision",
+  "base": "2da4f22fbb00d4f35403ad9d2ec212b376097942",
+  "environment": "Windows x64; staged-source export with existing verified rack, Python environment, approved local inputs and previously built Cedar. No workstation install.",
+  "source_verification": {
+    "rack_files": 4016,
+    "acoustic_v1_files": 546,
+    "source_files_including_notices": {
+      "Breaker": 273,
+      "Axle": 205,
+      "Ixox": 161
+    },
+    "sfx_wav_hashes": 320
+  },
+  "builds": [
+    {
+      "instrument": "Pipit",
+      "exit_code": 0,
+      "dpf_warnings": 14,
+      "dpf_assertions": 7
+    },
+    {
+      "instrument": "Breaker",
+      "exit_code": 0,
+      "dpf_warnings": 34,
+      "dpf_assertions": 17
+    },
+    {
+      "instrument": "Axle",
+      "exit_code": 0,
+      "dpf_warnings": 34,
+      "dpf_assertions": 17
+    },
+    {
+      "instrument": "Lark",
+      "exit_code": 0,
+      "dpf_warnings": 22,
+      "dpf_assertions": 11
+    }
+  ],
+  "existing_tests": {
+    "accept.py": {
+      "exit_code": 0,
+      "dpf_warnings": 84,
+      "dpf_assertions": 36
+    },
+    "chains.py": {
+      "exit_code": 0,
+      "dpf_warnings": 24,
+      "dpf_assertions": 0
+    },
+    "colours.py": {
+      "exit_code": 0,
+      "dpf_warnings": 6,
+      "dpf_assertions": 0
+    },
+    "daw.py": {
+      "exit_code": 0,
+      "dpf_warnings": 4,
+      "dpf_assertions": 2
+    },
+    "engine_commands.py": {
+      "exit_code": 0,
+      "dpf_warnings": 0,
+      "dpf_assertions": 0
+    },
+    "ingest.py": {
+      "exit_code": 0,
+      "dpf_warnings": 0,
+      "dpf_assertions": 0
+    },
+    "instruments.py": {
+      "exit_code": 0,
+      "dpf_warnings": 64,
+      "dpf_assertions": 26
+    },
+    "producer.py": {
+      "exit_code": 0,
+      "dpf_warnings": 0,
+      "dpf_assertions": 0
+    },
+    "producer_safety.py": {
+      "exit_code": 0,
+      "dpf_warnings": 0,
+      "dpf_assertions": 0
+    },
+    "remote.py": {
+      "exit_code": 0,
+      "dpf_warnings": 0,
+      "dpf_assertions": 0
+    },
+    "workflow.py": {
+      "exit_code": 0,
+      "dpf_warnings": 0,
+      "dpf_assertions": 0
+    }
+  },
+  "new_tests": {
+    "producer_upgrade.py": {
+      "exit_code": 0,
+      "passed": 6
+    }
+  },
+  "offline_rack": {
+    "command": "python -B workflows/producer-upgrade/verify_rack.py --cedar --ixox",
+    "exit_code": 0,
+    "dpf_warnings": 44,
+    "dpf_assertions": 22,
+    "presets": [
+      "AxleDI",
+      "BreakerDI",
+      "CedarStudy1A",
+      "CedarStudy1B",
+      "CedarStudy2A",
+      "CedarStudy2B",
+      "Finch",
+      "Linnet",
+      "Skylark",
+      "SplitCane",
+      "Wren"
+    ],
+    "additional_sample_map": "Ixox Flute.sfz",
+    "machine_paths": [
+      "Amber",
+      "Heat",
+      "Speaker",
+      "Splice"
+    ],
+    "lmms": {
+      "stems": [
+        "Amber.wav",
+        "Speaker.wav",
+        "Splice.wav"
+      ],
+      "rate": 48000,
+      "stem_frames": 96000,
+      "bounce_frames": 121088,
+      "excluded_per_edge": 256,
+      "max_abs_delta": 4.470348358154297e-08,
+      "max_delta_interior": 4.470348358154297e-08,
+      "max_delta_first_edge": 5.262423795388856e-17,
+      "max_delta_last_edge": 5.1550375539059965e-17,
+      "max_extra_tail": 0.0,
+      "tolerance": 5e-05
+    }
+  },
+  "limitations": [
+    "Offline signal and recall evidence only. DPF teardown assertions and warnings remain.",
+    "External runtime, source packs, SFX and Cedar binary were provided locally; no blank-machine provisioning or download test.",
+    "No live host, ARIA feature parity, artist verdict, mobile listening, external model, deployment or commercial licence clearance."
+  ]
+}

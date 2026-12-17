@@ -1,0 +1,14 @@
+{
+ "name": "Ground",
+ "instrument": "Walnut",
+ "about": "A round, held bass under an acoustic group: fingers, treble rolled off, the note kept level for as long as it is held; shape it with controller 11.",
+ "params": {
+  "level": 0.7,
+  "tone": 0.29,
+  "sustain": 1.0,
+  "release": 0.3,
+  "soft": 0.3,
+  "pick": 1.0,
+  "mono": 1.0
+ }
+}

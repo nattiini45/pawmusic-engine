@@ -1,0 +1,16 @@
+{
+  "name": "Skylark",
+  "instrument": "Lark",
+  "about": "Expressive transverse flute at native sample positions. Dry and lightly breathed, external pitch curve.",
+  "params": {
+    "level": 0.7,
+    "tone": 0.96,
+    "air": 0.17,
+    "vibrato": 0.0,
+    "attack": 0.12,
+    "release": 0.21,
+    "glide": 0.035,
+    "lift": 0.0,
+    "body": 0
+  }
+}

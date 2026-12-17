@@ -1,0 +1,20 @@
+{
+ "name": "Fireside",
+ "instrument": "Cedar",
+ "about": "Nylon guitar by the fire: flesh of the fingers, plucked over the end of the fretboard so the even partials step back, a round thumb with weight on the wound strings, a light nail tick and a body that answers every stroke.",
+ "params": {
+  "level": 0.7,
+  "tone": 0.8,
+  "damp": 0.15,
+  "release": 0.3,
+  "touch": 0.0,
+  "width": 0.25,
+  "body": 0.5,
+  "tune": 0.0,
+  "thumb": 0.9,
+  "knock": 0.35,
+  "bass": 0.95,
+  "pluck": 0.55,
+  "nail": 0.3
+ }
+}

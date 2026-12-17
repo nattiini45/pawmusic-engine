@@ -1,0 +1,8 @@
+* text=auto eol=lf
+setup.cmd text eol=crlf
+# The Colab workflow asserts the original byte hashes of these inputs and receipts.
+workflows/open-weight-models/Score.abc -text
+workflows/open-weight-models/Audition.json -text
+workflows/open-weight-models/Sketch.mid -text
+workflows/open-weight-models/receipts/provenance.json -text
+workflows/open-weight-models/receipts/run-receipt.json -text

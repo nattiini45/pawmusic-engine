@@ -1,0 +1,15 @@
+{
+  "name": "SplitCane",
+  "instrument": "Pipit",
+  "about": "Small transverse cane; soft tongue and pressure-sensitive partials. Draw phrasing with CC11 and pitch wheel.",
+  "params": {
+    "level": 0.7,
+    "air": 0.42,
+    "vibrato": 0.0,
+    "attack": 0.14,
+    "release": 0.19,
+    "glide": 0.35,
+    "edge": 0.58,
+    "duct": 0
+  }
+}

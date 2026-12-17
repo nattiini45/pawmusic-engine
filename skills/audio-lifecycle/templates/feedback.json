@@ -1,0 +1,16 @@
+{
+  "id": "2026-01-16-bridge-a-feedback",
+  "date": "2026-01-16",
+  "kind": "feedback",
+  "song": "Example",
+  "take": "A",
+  "decision": "Can the guitar finish the piano question?",
+  "evidence": "Label the actual listener and the playback context.",
+  "diagnosis": "State which prediction held or failed, separate from the quote.",
+  "action": "Record the decision. Do not infer release permission.",
+  "next": "Check whether a retry is authorized.",
+  "proof": "receipts/a.json",
+  "parent": "2026-01-15-bridge-a",
+  "quote": "Replace with the exact relevant listener response.",
+  "outcome": "pending"
+}

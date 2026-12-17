@@ -1,0 +1,13 @@
+{
+  "id": "2026-01-15-bridge-a",
+  "date": "2026-01-15",
+  "kind": "take",
+  "song": "Example",
+  "take": "A",
+  "decision": "Can the guitar finish the piano question?",
+  "evidence": "Illustrative template only. Replace every value with session evidence.",
+  "diagnosis": "A matching attack may obscure the change of player.",
+  "action": "Leave the piano answer out; keep the click, bass and return fixed.",
+  "next": "If the loss persists, test dry and wet with identical pre-roll.",
+  "proof": "receipts/a.json"
+}

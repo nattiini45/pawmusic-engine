@@ -1,0 +1,16 @@
+{
+  "name": "Linnet",
+  "instrument": "Lark",
+  "about": "Transverse flute, expressive CC0 takes, smaller pipe via lower-key selection. Use CC11 for breath and overlap to slur.",
+  "params": {
+    "level": 0.7,
+    "tone": 0.96,
+    "air": 0.28,
+    "vibrato": 0.0,
+    "attack": 0.12,
+    "release": 0.21,
+    "glide": 0.085,
+    "lift": 0.6,
+    "body": 0
+  }
+}

@@ -1,0 +1,18 @@
+{
+ "name": "Breath",
+ "instrument": "Willow",
+ "about": "The wooden flute, breathy and hollow, each note with its own colour. No vibrato of its own: draw pitch with the wheel and loudness with controller 11, slur by overlapping notes.",
+ "params": {
+  "level": 0.7,
+  "tone": 0.95,
+  "air": 0.2,
+  "vibrato": 0.0,
+  "rate": 0.56,
+  "delay": 0.37,
+  "attack": 0.15,
+  "release": 0.3,
+  "glide": 0.3,
+  "forte": 1.0,
+  "body": 2.0
+ }
+}

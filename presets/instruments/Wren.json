@@ -1,0 +1,16 @@
+{
+  "name": "Wren",
+  "instrument": "Lark",
+  "about": "Baroque recorder, independent CC0 vibrato takes. Pitch wheel leads and CC11 shapes each breath.",
+  "params": {
+    "level": 0.7,
+    "tone": 0.96,
+    "air": 0.22,
+    "vibrato": 0.0,
+    "attack": 0.12,
+    "release": 0.21,
+    "glide": 0.085,
+    "lift": 0.42,
+    "body": 1
+  }
+}

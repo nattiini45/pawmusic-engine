@@ -1,0 +1,22 @@
+{
+  "name": "CedarStudy1B",
+  "instrument": "Cedar",
+  "about": "Paired tone and damping study. Not a recommended final sound.",
+  "params": {
+    "level": 0.7,
+    "tone": 0.78,
+    "damp": 0.12,
+    "release": 0.3,
+    "touch": 0.0,
+    "width": 0.35,
+    "body": 0.5,
+    "tune": 0.0,
+    "thumb": 0.9,
+    "knock": 0.35,
+    "bass": 0.95,
+    "pluck": 0.66,
+    "nail": 0.42,
+    "ring": 0.9,
+    "linger": 0.45
+  }
+}

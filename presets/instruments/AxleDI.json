@@ -1,0 +1,10 @@
+{
+  "name": "AxleDI",
+  "instrument": "Axle",
+  "about": "Single dry pickup. Audition before adding serial amp or cabinet processing.",
+  "params": {
+    "level": 0.72,
+    "tone": 0.8,
+    "release": 0.34
+  }
+}

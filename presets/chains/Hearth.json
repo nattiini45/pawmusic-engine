@@ -1,0 +1,10 @@
+{
+ "name": "Hearth",
+ "about": "A small wooden room: early reflections and half a second of tail, no low end. Run it as a return (all wet) behind dry prints; it gives width and air without moving the players back.",
+ "warm": 0.5,
+ "stages": [
+  {"fx": "HighpassFilter", "cutoff_frequency_hz": 160.0},
+  {"vst": "DragonflyRoomReverb", "params": {"dry_level": 0.0, "early_level": 70.0, "early_send": 30.0, "late_level": 55.0, "size_m": 9.0, "width": 110.0, "predelay_ms": 6.0, "decay_s": 0.45, "diffuse": 75.0, "spin_hz": 0.6, "wander": 25.0, "high_cut_hz": 9000.0, "early_damp_hz": 8000.0, "late_damp_hz": 6000.0, "low_boost": 20.0, "boost_freq_hz": 400.0, "low_cut_hz": 120.0}},
+  {"fx": "LowpassFilter", "cutoff_frequency_hz": 9500.0}
+ ]
+}

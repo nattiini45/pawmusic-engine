@@ -1,0 +1,10 @@
+{
+ "name": "Longhall",
+ "about": "A long, soft hall: about three seconds of tail, little early sound, no low end. Run it as a return (all wet) under a lead line; it lingers after each phrase without moving the player back.",
+ "warm": 0.5,
+ "stages": [
+  {"fx": "HighpassFilter", "cutoff_frequency_hz": 250.0},
+  {"vst": "DragonflyHallReverb", "params": {"dry_level": 0.0, "early_level": 15.0, "early_send": 20.0, "late_level": 70.0, "size_m": 32.0, "width": 120.0, "predelay_ms": 18.0, "diffuse": 90.0, "low_cut_hz": 200.0, "low_cross_hz": 500.0, "low_mult_x": 0.9, "high_cut_hz": 7000.0, "high_cross_hz": 4500.0, "high_mult_x": 0.5, "spin_hz": 1.5, "wander_ms": 20.0, "decay_s": 3.0, "modulation": 20.0}},
+  {"fx": "LowpassFilter", "cutoff_frequency_hz": 8000.0}
+ ]
+}

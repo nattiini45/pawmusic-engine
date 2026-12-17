@@ -1,0 +1,22 @@
+{
+ "name": "Afterglow",
+ "instrument": "Cedar",
+ "about": "Fireside with the instrument left to sing: the octave of the wound strings and the fundamental of the plain ones are kept sounding for seconds after each stroke, until the left hand lets go (note-off). Strings and the nail's hiss are spread a little between the sides. Give every chord its note-offs at the change of harmony, not at the next stroke.",
+ "params": {
+  "level": 0.7,
+  "tone": 0.8,
+  "damp": 0.08,
+  "release": 0.3,
+  "touch": 0.0,
+  "width": 0.35,
+  "body": 0.5,
+  "tune": 0.0,
+  "thumb": 0.9,
+  "knock": 0.35,
+  "bass": 0.95,
+  "pluck": 0.55,
+  "nail": 0.3,
+  "ring": 0.9,
+  "linger": 0.45
+ }
+}
