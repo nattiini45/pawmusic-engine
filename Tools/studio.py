@@ -1,9 +1,9 @@
 import argparse
-import subprocess as sp
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from child_process import open_child
 from rack import D, S, X, bounce, cfg, config, instrument, lm, midi, session, vst
 
 parser = argparse.ArgumentParser(
@@ -25,7 +25,8 @@ for name in ["open", "bounce", "play", "project", "probe"]:
 args = parser.parse_args()
 config()
 if args.cmd == "open":
-    sp.Popen([lm, "-c", cfg, args.project.resolve()], cwd=lm.parent)
+    # LMMS is a GUI application: open_child only keeps a console window from appearing beside the editor.
+    open_child([lm, "-c", cfg, args.project.resolve()], cwd=lm.parent)
 elif args.cmd == "project":
     if args.project.exists():
         raise FileExistsError(args.project)
