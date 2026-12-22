@@ -1,0 +1,636 @@
+"""Regression tests for the surgical MIDI and ABC tools in Tools/midi_ops.py."""
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import mido
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "Tools"))
+import midi_ops as midi
+
+
+def doc(notes, controls=(), bpm=120.0, tpb=480, ts=(4, 4)):
+    return midi.MidiDocument(tpb, bpm, ts, list(notes), list(controls))
+
+
+class SliceKeepsPatch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_slice_carries_patch_selection(self):
+        src = self.root / "src.mid"
+        midi.write_midi(doc([midi.Note(16, 1, 60, 90, 0, 0)],
+                            [midi.ControlEvent(0.0, "program_change", 0, 0, program=24)]), src)
+        out = self.root / "slice.mid"
+        midi.slice_midi(src, out, 4, 8)
+        got = midi.read_midi(out)
+        self.assertEqual([(c.kind, c.beat, c.program) for c in got.controls],
+                         [("program_change", 0.0, 24)])
+        self.assertEqual([(n.start_beat, n.pitch) for n in got.notes], [(0.0, 60)])
+
+    def test_rearrange_carries_patch_selection(self):
+        src = self.root / "src.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0), midi.Note(4, 1, 62, 90, 0, 0)],
+                            [midi.ControlEvent(0.0, "program_change", 0, 0, program=24),
+                             midi.ControlEvent(4.0, "program_change", 0, 0, program=5)]), src)
+        out = self.root / "rearr.mid"
+        midi.rearrange_midi(src, out, {"A": (0.0, 1.0), "B": (1.0, 2.0)}, ["B", "A"])
+        got = midi.read_midi(out)
+        # Section B starts at beat 4: it inherits program 24 from before the cut and
+        # then selects program 5 at its own first beat; section A follows at beat 4.
+        self.assertEqual([(c.beat, c.program) for c in got.controls],
+                         [(0.0, 24), (0.0, 5), (4.0, 24)])
+        self.assertEqual([(n.start_beat, n.pitch) for n in got.notes], [(0.0, 62), (4.0, 60)])
+
+
+class TempoMapSurvives(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def two_tempo_file(self):
+        """Four beats at 120 bpm, then four beats at 60 bpm: 6.0 s in total."""
+        mid = mido.MidiFile(type=1, ticks_per_beat=480)
+        tr = mido.MidiTrack()
+        mid.tracks.append(tr)
+        tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+        tr.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+        tr.append(mido.Message("note_on", channel=0, note=60, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=480 * 4))
+        tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(60), time=0))
+        tr.append(mido.Message("note_on", channel=0, note=62, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=62, velocity=0, time=480 * 4))
+        tr.append(mido.MetaMessage("end_of_track", time=0))
+        src = self.root / "tempo.mid"
+        mid.save(str(src))
+        return src
+
+    def test_quantize_keeps_tempo_map(self):
+        src = self.two_tempo_file()
+        out = self.root / "q.mid"
+        midi.quantize_midi(src, out, grid=0.25, strength=1.0)
+        after = mido.MidiFile(str(out))
+        self.assertEqual(sum(1 for m in after if m.type == "set_tempo"), 2)
+        self.assertAlmostEqual(after.length, mido.MidiFile(str(src)).length, places=3)
+
+    def test_slice_keeps_tempo_map(self):
+        src = self.two_tempo_file()
+        out = self.root / "slice.mid"
+        midi.slice_midi(src, out, 1, 2)
+        after = mido.MidiFile(str(out))
+        self.assertEqual([m.tempo for m in after if m.type == "set_tempo"], [mido.bpm2tempo(60)])
+        self.assertAlmostEqual(after.length, 4.0, places=3)
+
+    def test_json_round_trip_keeps_tempo_map(self):
+        src = self.two_tempo_file()
+        copy = self.root / "copy.mid"
+        midi.from_json(midi.to_json_dict(src), copy)
+        after = mido.MidiFile(str(copy))
+        self.assertEqual(sum(1 for m in after if m.type == "set_tempo"), 2)
+        self.assertAlmostEqual(after.length, mido.MidiFile(str(src)).length, places=3)
+
+
+class AbcEndings(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def tune(self, body):
+        out = self.root / "abc.mid"
+        midi.abc_to_midi("X:1\nM:4/4\nL:1/8\nK:C\n" + body + "\n", out)
+        return midi.read_midi(out).notes
+
+    def test_first_and_second_ending_keeps_every_note(self):
+        notes = self.tune("|:C D|[1E F|G A:|2B c|d e|")
+        self.assertEqual([n.pitch for n in notes],
+                         [60, 62, 64, 65, 67, 69, 60, 62, 71, 72, 74, 76])
+
+    def test_bar_line_ending_form(self):
+        notes = self.tune("|:C D|1E F|G A:|2B c|d e|")
+        self.assertEqual(len(notes), 12)
+
+    def test_plain_repeat_still_doubles(self):
+        self.assertEqual(len(self.tune("|:C D E F:|")), 8)
+
+    def test_a_later_plain_repeat_uses_its_own_pass_count(self):
+        notes = self.tune("|:C|[1D|[2E|[3F:| G |:A B:| C|")
+        self.assertEqual([n.pitch for n in notes].count(69), 2)
+        self.assertEqual([n.pitch for n in notes].count(71), 2)
+
+    def test_chords_still_parse(self):
+        notes = self.tune("[CEG]2 z |")
+        self.assertEqual(sorted(n.pitch for n in notes), [60, 64, 67])
+
+
+class AbcFields(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def write(self, abc):
+        out = self.root / "abc.mid"
+        midi.abc_to_midi(abc, out)
+        return out
+
+    def test_lyric_line_is_not_music(self):
+        out = self.write("X:1\nM:4/4\nL:1/8\nK:C\nC D E F |\nw: C D E F\n")
+        notes = midi.read_midi(out).notes
+        self.assertEqual(len(notes), 4)
+        self.assertAlmostEqual(max(n.start_beat + n.dur_beat for n in notes), 2.0, places=3)
+
+    def test_minor_key_spelled_with_a_space(self):
+        out = self.write("X:1\nM:4/4\nL:1/8\nK:A minor\nC D E F |\n")
+        self.assertEqual([n.pitch for n in midi.read_midi(out).notes], [60, 62, 64, 65])
+
+    def test_tempo_field_without_equals_sign(self):
+        out = self.write("X:1\nM:4/4\nL:1/8\nQ:1/4 120\nK:C\nC D E F |\n")
+        self.assertEqual(midi.inspect_midi(out)["bpm"], 120.0)
+
+
+class FromJsonValidation(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def expect(self, payload, field):
+        with self.assertRaises(ValueError) as ctx:
+            midi.from_json(payload, self.root / "bad.mid")
+        self.assertIn(field, str(ctx.exception))
+
+    def test_out_of_range_note_fields(self):
+        rows = [("pitch", {"beat": 0, "dur": 1, "pitch": 200, "vel": 90}),
+                ("vel", {"beat": 0, "dur": 1, "pitch": 60, "vel": 0}),
+                ("ch", {"beat": 0, "dur": 1, "pitch": 60, "vel": 90, "ch": 99})]
+        for field, row in rows:
+            with self.subTest(field=field):
+                self.expect({"notes": [row]}, field)
+
+    def test_invalid_document_fields(self):
+        self.expect({"ticks_per_beat": 0, "notes": []}, "ticks_per_beat")
+        self.expect({"bpm": 0, "notes": []}, "bpm")
+        self.expect({"bpm": -120, "notes": []}, "bpm")
+        self.expect({"time_signature": [4, 3], "notes": []}, "time_signature")
+
+    def test_out_of_range_controls(self):
+        self.expect({"notes": [], "cc": [{"beat": 0, "ch": 0, "control": 200, "value": 10}]}, "control")
+        self.expect({"notes": [], "programs": [{"beat": 0, "ch": 0, "program": 300}]}, "program")
+        self.expect({"notes": [], "wheel": [{"beat": 0, "ch": 0, "pitch": 99999}]}, "pitch")
+
+    def test_valid_payload_still_writes(self):
+        out = self.root / "ok.mid"
+        midi.from_json({"bpm": 120, "notes": [{"beat": 0, "dur": 1, "pitch": 60, "vel": 90, "ch": 9}]}, out)
+        self.assertEqual([(n.pitch, n.channel) for n in midi.read_midi(out).notes], [(60, 9)])
+
+
+class InspectMixedMeter(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_bar_count_follows_a_time_signature_change(self):
+        mid = mido.MidiFile(type=1, ticks_per_beat=480)
+        tr = mido.MidiTrack()
+        mid.tracks.append(tr)
+        tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+        tr.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+        tr.append(mido.Message("note_on", channel=0, note=60, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=480 * 4))
+        tr.append(mido.MetaMessage("time_signature", numerator=3, denominator=4, time=0))
+        tr.append(mido.Message("note_on", channel=0, note=62, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=62, velocity=0, time=480 * 3))
+        tr.append(mido.MetaMessage("end_of_track", time=0))
+        src = self.root / "meter.mid"
+        mid.save(str(src))
+        info = midi.inspect_midi(src)
+        self.assertEqual(info["time_signature"], [4, 4])
+        self.assertEqual(info["total_bars"], 2.0)
+        self.assertEqual(info["notes_per_bar"], [1, 1])
+
+    def test_single_meter_bar_count_is_unchanged(self):
+        src = self.root / "plain.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0), midi.Note(8, 1, 62, 90, 0, 0)]), src)
+        info = midi.inspect_midi(src)
+        self.assertEqual(info["total_bars"], 2.25)
+        self.assertEqual(info["notes_per_bar"], [1, 0, 1])
+
+
+class AtomicWrite(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_failed_write_keeps_the_previous_file(self):
+        target = self.root / "a.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        with patch.object(mido.MidiFile, "_save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["a.mid"])
+
+    def test_failed_to_json_keeps_the_previous_file(self):
+        src = self.root / "a.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), src)
+        target = self.root / "a.json"
+        target.write_text("keep", encoding="utf-8")
+        with patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                midi.main(["to-json", str(src), str(target)])
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["a.json", "a.mid"])
+
+
+class AbcHostileRepeat(unittest.TestCase):
+    """A hostile ending count must fail fast, never spin inside the Studio helper."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def hostile(self, body, timeout=20):
+        abc = "X:1\nM:4/4\nL:1/8\nK:C\n" + body + "\n"
+        script = self.root / "child.py"
+        script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, " + repr(str(ROOT / "Tools")) + ")\n"
+            "import midi_ops\n"
+            "try:\n"
+            "    midi_ops.abc_to_midi(" + repr(abc) + ", Path(sys.argv[1]))\n"
+            "    print(\"WROTE\")\n"
+            "except Exception as exc:\n"
+            "    print(\"ERR \" + type(exc).__name__ + \": \" + str(exc))\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), str(self.root / "out.mid")],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return proc.stdout.strip()
+
+    def test_hostile_ending_number_fails_fast(self):
+        out = self.hostile("|:C|[999999999D:|")
+        self.assertTrue(out.startswith("ERR ValueError"), out)
+        self.assertIn("ending", out.lower())
+
+    def test_many_endings_fail_fast(self):
+        body = "|:C|" + "".join(f"[{i}D|" for i in range(1, 41)) + ":|"
+        out = self.hostile(body)
+        self.assertTrue(out.startswith("ERR ValueError"), out)
+        self.assertIn("ending", out.lower())
+
+    def test_three_endings_still_play(self):
+        out = self.root / "three.mid"
+        midi.abc_to_midi("X:1\nM:4/4\nL:1/8\nK:C\n|:C|[1D|[2E|[3F:|\n", out)
+        self.assertEqual([n.pitch for n in midi.read_midi(out).notes], [60, 62, 60, 64, 60, 65])
+
+
+class InspectBarGridBound(unittest.TestCase):
+    """A crafted meter must be refused, never expanded into millions of bars."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def crafted(self, denominator):
+        mid = mido.MidiFile(type=1, ticks_per_beat=480)
+        tr = mido.MidiTrack()
+        mid.tracks.append(tr)
+        tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+        tr.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+        tr.append(mido.Message("note_on", channel=0, note=60, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=480 * 4))
+        tr.append(mido.MetaMessage("time_signature", numerator=1, denominator=denominator, time=0))
+        tr.append(mido.Message("note_on", channel=0, note=62, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=62, velocity=0, time=480))
+        tr.append(mido.MetaMessage("end_of_track", time=0))
+        src = self.root / f"meter_{denominator}.mid"
+        mid.save(str(src))
+        return src
+
+    def test_absurd_meter_is_refused_fast(self):
+        for denominator in (2 ** 20, 2 ** 22):
+            with self.subTest(denominator=denominator):
+                src = self.crafted(denominator)
+                start = time.monotonic()
+                with self.assertRaises(ValueError) as ctx:
+                    midi.inspect_midi(src)
+                self.assertIn("Bar grid", str(ctx.exception))
+                self.assertLess(time.monotonic() - start, 5.0)
+
+
+class AbcTempoField(unittest.TestCase):
+    """A Q: field must never produce a file midi_ops cannot read back."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_zero_tempo_is_refused(self):
+        out = self.root / "zero.mid"
+        with self.assertRaises(ValueError) as ctx:
+            midi.abc_to_midi("X:1\nM:4/4\nL:1/8\nQ:1/4 0\nK:C\nC D E F |\n", out)
+        self.assertIn("Q:", str(ctx.exception))
+        self.assertFalse(out.exists())
+
+    def test_absurd_tempo_is_refused(self):
+        out = self.root / "huge.mid"
+        with self.assertRaises(ValueError) as ctx:
+            midi.abc_to_midi("X:1\nM:4/4\nL:1/8\nQ:1/4 999999999999\nK:C\nC D E F |\n", out)
+        self.assertIn("Q:", str(ctx.exception))
+        self.assertFalse(out.exists())
+
+    def test_valid_tempo_reads_back(self):
+        out = self.root / "ok.mid"
+        midi.abc_to_midi("X:1\nM:4/4\nL:1/8\nQ:1/4 240\nK:C\nC D E F |\n", out)
+        self.assertEqual(midi.inspect_midi(out)["bpm"], 240.0)
+
+
+class ReplaceOpenTarget(unittest.TestCase):
+    """An open target must fail loudly, never fall back to a non-atomic write."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_open_target_fails_with_a_clear_message(self):
+        target = self.root / "a.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        with patch("os.replace", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(PermissionError) as ctx:
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertIn("open in another program", str(ctx.exception))
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["a.mid"])
+
+    def test_replace_is_retried_before_failing(self):
+        target = self.root / "b.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        real = os.replace
+        calls = []
+
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) < 3:
+                raise PermissionError(13, "Permission denied")
+            return real(src, dst)
+
+        with patch("os.replace", side_effect=flaky):
+            midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([n.pitch for n in midi.read_midi(target).notes], [72])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only open-handle behaviour")
+    def test_real_open_handle_is_reported(self):
+        target = self.root / "c.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        with open(target, "rb"):
+            with self.assertRaises(PermissionError) as ctx:
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+            self.assertIn("open in another program", str(ctx.exception))
+        self.assertEqual(target.read_bytes(), before)
+        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual([n.pitch for n in midi.read_midi(target).notes], [72])
+
+    def test_rewrite_preserves_the_existing_file_mode(self):
+        target = self.root / "mode.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        os.chmod(target, 0o600)
+        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+
+    def test_transpose_write_is_atomic(self):
+        src = self.root / "src.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), src)
+        out = self.root / "out.mid"
+        out.write_bytes(b"previous")
+        with patch.object(mido.MidiFile, "_save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                midi.transpose_midi(src, out, 1)
+        self.assertEqual(out.read_bytes(), b"previous")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["out.mid", "src.mid"])
+
+
+class InspectMeterMapBound(unittest.TestCase):
+    """A crafted meter map is refused; a long legitimate piece still reads."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def crafted(self, meters):
+        mid = mido.MidiFile(type=1, ticks_per_beat=480)
+        tr = mido.MidiTrack()
+        mid.tracks.append(tr)
+        tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+        for _ in range(meters):
+            tr.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=1))
+        tr.append(mido.Message("note_on", channel=0, note=60, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=480))
+        tr.append(mido.MetaMessage("end_of_track", time=0))
+        src = self.root / f"meters_{meters}.mid"
+        mid.save(str(src))
+        return src
+
+    def piece(self, bars, change=True):
+        """A real piece: one bar per meter event, alternating 4/4 and 3/4 when it changes."""
+        mid = mido.MidiFile(type=1, ticks_per_beat=480)
+        tr = mido.MidiTrack()
+        mid.tracks.append(tr)
+        tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+        for i in range(bars):
+            num = 4 if (not change or i % 2 == 0) else 3
+            tr.append(mido.MetaMessage("time_signature", numerator=num, denominator=4, time=0))
+            tr.append(mido.Message("note_on", channel=0, note=60, velocity=90, time=0))
+            tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=480 * num))
+        tr.append(mido.MetaMessage("end_of_track", time=0))
+        src = self.root / f"piece_{bars}_{int(change)}.mid"
+        mid.save(str(src))
+        return src
+
+    def test_long_changing_meter_piece_still_reads(self):
+        info = midi.inspect_midi(self.piece(1200))
+        self.assertEqual(info["total_bars"], 1200.0)
+
+    def test_redundant_meter_per_bar_song_still_reads(self):
+        info = midi.inspect_midi(self.piece(1001, change=False))
+        self.assertEqual(info["total_bars"], 1001.0)
+
+    def test_largest_accepted_meter_map_reads(self):
+        midi.inspect_midi(self.crafted(50000))
+
+    def test_crafted_meter_map_is_refused_fast(self):
+        src = self.crafted(100000)
+        start = time.monotonic()
+        with self.assertRaises(ValueError) as ctx:
+            midi.inspect_midi(src)
+        self.assertIn("Meter map", str(ctx.exception))
+        self.assertLess(time.monotonic() - start, 5.0)
+
+
+class AbcExpansionBound(unittest.TestCase):
+    """The total expansion work is bounded, not only the number of passes."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def maximum_body(self):
+        script = self.root / "child.py"
+        script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, " + repr(str(ROOT / "Tools")) + ")\n"
+            "import midi_ops\n"
+            "filler = (\"C D E F |\" * 26000)[:199000]\n"
+            "body = \"|:\" + filler + \"\".join(\"[%dD E F G|\" % i for i in range(1, 8)) + \"[8D E F G:|\"\n"
+            "abc = \"X:1\\nM:4/4\\nL:1/8\\nK:C\\n\" + body + \"\\n\"\n"
+            "try:\n"
+            "    midi_ops.abc_to_midi(abc, Path(sys.argv[1]))\n"
+            "    print(\"WROTE\")\n"
+            "except Exception as exc:\n"
+            "    print(\"ERR \" + type(exc).__name__ + \": \" + str(exc))\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), str(self.root / "out.mid")],
+            capture_output=True, text=True, timeout=60,
+        )
+        return proc.stdout.strip()
+
+    def test_maximum_body_with_eight_endings_fails_fast(self):
+        out = self.maximum_body()
+        self.assertTrue(out.startswith("ERR ValueError"), out)
+        self.assertIn("expand", out.lower())
+
+    def test_large_legal_expansion_still_works(self):
+        out = self.root / "big.mid"
+        body = "|:" + ("C D E F |" * 1999) + "C D E F:|"
+        midi.abc_to_midi("X:1\nM:4/4\nL:1/8\nK:C\n" + body + "\n", out)
+        self.assertEqual(len(midi.read_midi(out).notes), 16000)
+
+
+class ReplaceBlockerCases(unittest.TestCase):
+    """An open handle, a read-only file and a missing permission each get their own answer."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_read_only_target_is_named_and_not_retried(self):
+        target = self.root / "ro.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        self.addCleanup(lambda: os.chmod(target, stat.S_IWRITE | stat.S_IREAD) if target.exists() else None)
+        os.chmod(target, stat.S_IREAD)
+        real = os.replace
+        calls = []
+
+        def counting(src, dst):
+            calls.append(dst)
+            return real(src, dst)
+
+        with patch("os.replace", side_effect=counting):
+            with self.assertRaises(PermissionError) as ctx:
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertIn("read-only", str(ctx.exception))
+        self.assertEqual(len(calls), 0)
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_missing_permission_is_named_and_not_retried(self):
+        target = self.root / "acl.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        calls = []
+
+        def denied(src, dst):
+            calls.append(dst)
+            raise PermissionError(13, "Permission denied")
+
+        with patch("os.replace", side_effect=denied), patch("os.access", return_value=False):
+            with self.assertRaises(PermissionError) as ctx:
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertIn("permission", str(ctx.exception).lower())
+        self.assertNotIn("open in another program", str(ctx.exception))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_directory_target_is_named_and_not_retried(self):
+        target = self.root / "dir.mid"
+        target.mkdir()
+        calls = []
+
+        def denied(src, dst):
+            calls.append(dst)
+            raise PermissionError(13, "Permission denied")
+
+        with patch("os.replace", side_effect=denied):
+            with self.assertRaises(PermissionError) as ctx:
+                midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        self.assertIn("directory", str(ctx.exception).lower())
+        self.assertEqual(len(calls), 0)
+
+    @unittest.skipUnless(sys.platform == "win32", "needs icacls and a real deny-DELETE ACL")
+    def test_deny_delete_acl_is_reported_as_permission(self):
+        target = self.root / "deny.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        user = os.environ.get("USERNAME", "")
+        # A file-only deny does not block a replace while the directory still grants
+        # DELETE_CHILD, which is the case in the OS temp directory.
+        denies = [subprocess.run(["icacls", str(path), "/deny", f"{user}:({right})"],
+                                 capture_output=True, text=True, errors="replace")
+                  for path, right in ((target, "D"), (self.root, "DC"))]
+        if any(d.returncode != 0 for d in denies):
+            self.skipTest("icacls could not set a deny-DELETE ACL: " + denies[0].stdout + denies[0].stderr)
+        for path in (target, self.root):
+            self.addCleanup(subprocess.run, ["icacls", str(path), "/reset"],
+                            capture_output=True, text=True, errors="replace")
+        real = os.replace
+        calls = []
+
+        def counting(src, dst):
+            calls.append(dst)
+            return real(src, dst)
+
+        with patch("os.replace", side_effect=counting):
+            with self.assertRaises(PermissionError) as ctx:
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertIn("permission", str(ctx.exception).lower())
+        self.assertNotIn("open in another program", str(ctx.exception))
+        self.assertEqual(len(calls), 1)
+        # The deny also blocks the read this comparison needs, so restore the rights
+        # first; resetting an ACL cannot change the bytes.
+        for path in (target, self.root):
+            subprocess.run(["icacls", str(path), "/reset"], capture_output=True, text=True, errors="replace")
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["deny.mid"])
+
+
+if __name__ == "__main__":
+    unittest.main()

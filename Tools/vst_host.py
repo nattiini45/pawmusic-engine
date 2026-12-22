@@ -13,6 +13,32 @@ plug-in, its parameters, the track's MIDI messages at absolute seconds and the
 print duration. The child writes a 48 kHz stereo float WAV of the plug-in's raw
 frames; the caller places and trims them exactly as it does the in-process
 result, so the same song can be rendered both ways and compared.
+
+Saved plug-in sound (VST3 state recall)
+---------------------------------------
+Named parameters do not hold most of a synth's sound: patches, wavetables,
+modulation and samples live in the plug-in's own state. A VST3 track keeps that
+state as engine["state"] (.vstpreset bytes, checksum and VST3 class id; see
+plugin_paths.py). Every render loads the state first, then the named params on
+top, in the isolated child and in-process alike. An unknown param name, a
+damaged or altered state, or a state saved by a different plug-in fails the
+track with a named error before the plug-in renders.
+
+Capture a sound into a track (runs the plug-in in an isolated child):
+
+  python -B Tools/vst_host.py capture SONG TRACK --preset SOUND.vstpreset
+  python -B Tools/vst_host.py capture SONG TRACK --editor     (Windows/macOS: tweak in the
+                                                             plug-in's window, close it to save)
+  python -B Tools/vst_host.py export-state SONG TRACK OUT.vstpreset
+  python -B Tools/vst_host.py forget-state SONG TRACK [--drop-invalid]
+
+capture starts from the track's current sound and params, folds those params
+into the saved sound (engine["params"] becomes empty; forget-state restores
+them), and prints JSON with the class id, size and checksum stored. export-state
+works without the plug-in installed. forget-state first checks the restored params
+against the installed plug-in in a child and changes nothing if one no longer fits;
+--drop-invalid forgets anyway and lists what it dropped. Render with --vst-host process (the
+Studio default) or in-process; both recall the same sound.
 """
 
 from __future__ import annotations
@@ -25,6 +51,7 @@ import signal
 import subprocess as sp
 import sys
 import tempfile
+import plugin_paths
 import time
 import warnings
 from pathlib import Path
@@ -45,6 +72,72 @@ LOG_TAIL_BYTES = 400
 
 class VstHostError(RuntimeError):
     """A hosted plug-in failed, crashed or ran past its timeout."""
+
+
+class PluginStateError(ValueError):
+    """A saved plug-in sound or a named parameter does not fit the loaded plug-in."""
+
+
+def _class_id(plugin: Any) -> str:
+    class_id, _ = plugin_paths.parse_vstpreset(plugin.preset_data)
+    return class_id
+
+
+def _describe(plugin: Any) -> dict[str, str]:
+    return {
+        "name": str(getattr(plugin, "name", "") or ""),
+        "manufacturer": str(getattr(plugin, "manufacturer_name", "") or ""),
+        "version": str(getattr(plugin, "version", "") or ""),
+    }
+
+
+def apply_params(plugin: Any, params: dict[str, Any] | None) -> None:
+    """Set named parameters, refusing names the plug-in does not have."""
+    params = dict(params or {})
+    known = getattr(plugin, "parameters", None)
+    if isinstance(known, dict):
+        unknown = sorted(key for key in params if key not in known)
+        if unknown:
+            import difflib
+
+            close = sorted({m for key in unknown for m in difflib.get_close_matches(key, list(known), n=3)})
+            sample = ", ".join(close or sorted(known)[:12]) or "none"
+            raise PluginStateError(
+                f"Unknown parameter(s) for {getattr(plugin, 'name', 'the plug-in')}: {', '.join(unknown)}. "
+                f"{'Did you mean' if close else 'Known names include'}: {sample}"
+            )
+    for key, value in params.items():
+        setattr(plugin, key, value)
+
+
+def apply_state(plugin: Any, engine: dict[str, Any]) -> None:
+    """Restore engine["state"] into a freshly loaded plug-in, after checking it belongs to it."""
+    data = plugin_paths.state_bytes(engine)
+    if data is None:
+        return
+    saved = engine["state"]["class_id"]
+    loaded = _class_id(plugin)
+    if loaded != saved:
+        who = engine["state"]["plugin"].get("name") or "another plug-in"
+        raise PluginStateError(
+            f"Saved sound belongs to VST3 class {saved} ({who}), but {getattr(plugin, 'name', 'this plug-in')} "
+            f"is class {loaded}; capture the sound again or point the track at the right plug-in."
+        )
+    try:
+        plugin.preset_data = data
+    except Exception as exc:
+        raise PluginStateError(f"{getattr(plugin, 'name', 'The plug-in')} refused its saved sound: {exc}") from None
+
+
+def load_configured(engine: dict[str, Any]) -> Any:
+    """Load a track's trusted VST3, restore its saved sound, then apply its named params."""
+    import pedalboard
+
+    engine = plugin_paths.checked_engine(engine)
+    plugin = pedalboard.load_plugin(str(engine["path"]))
+    apply_state(plugin, engine)
+    apply_params(plugin, engine.get("params"))
+    return plugin
 
 
 def resolve_mode(explicit: str | None = None) -> tuple[str, str]:
@@ -103,9 +196,14 @@ def _render_plugin(request: dict[str, Any]) -> np.ndarray:
     import mido
     import pedalboard
 
-    plugin = pedalboard.load_plugin(str(request["path"]))
-    for key, value in (request.get("params") or {}).items():
-        setattr(plugin, key, value)
+    name = request.get("rack_name")
+    if name:
+        plugin = pedalboard.load_plugin(str(plugin_paths.rack_file(name)))
+        for key, value in (request.get("params") or {}).items():
+            setattr(plugin, key, value)
+    else:
+        engine = request.get("engine") or {"path": request.get("path"), "params": request.get("params")}
+        plugin = load_configured({**engine, "type": "vst3"})
     messages = [mido.Message(**message) for message in request["messages"]]
     num_channels = int(request["num_channels"])
     out = plugin(
@@ -128,10 +226,42 @@ def child_main(argv: list[str]) -> int:
         sys.stderr.write(__doc__)
         return 2
     request = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-    if request.get("mode") != "vst3":
-        raise ValueError(f"Unsupported host request mode {request.get('mode')!r}")
-    raw = _render_plugin(request)
+    try:
+        if request.get("mode") == "capture":
+            return _capture_child(request)
+        if request.get("mode") == "check-params":
+            return _check_params_child(request)
+        if request.get("mode") != "vst3":
+            raise ValueError(f"Unsupported host request mode {request.get('mode')!r}")
+        raw = _render_plugin(request)
+    except PluginStateError as exc:
+        if request.get("error"):
+            Path(request["error"]).write_text(str(exc), encoding="utf-8")
+            return 3
+        raise
     sf.write(str(request["output"]), raw, S, subtype="FLOAT")
+    return 0
+
+
+def _capture_child(request: dict[str, Any]) -> int:
+    """Child side of capture: start from the track's sound, change it, write the new .vstpreset."""
+    plugin = load_configured(request["engine"])
+    preset = request.get("preset")
+    if preset:
+        data = Path(preset).read_bytes()
+        if len(data) > plugin_paths.MAX_STATE_BYTES:
+            raise PluginStateError(f"Preset is larger than {plugin_paths.MAX_STATE_BYTES} bytes.")
+        class_id, _ = plugin_paths.parse_vstpreset(data)
+        if class_id != _class_id(plugin):
+            raise PluginStateError(f"Preset is for VST3 class {class_id}, not {plugin.name} ({_class_id(plugin)}).")
+        try:
+            plugin.preset_data = data
+        except Exception as exc:
+            raise PluginStateError(f"{plugin.name} refused the preset: {exc}") from None
+    elif request.get("editor"):
+        plugin.show_editor()
+    state = plugin_paths.make_state(plugin.preset_data, _describe(plugin), request["engine"].get("params"))
+    Path(request["output"]).write_text(json.dumps(state), encoding="utf-8")
     return 0
 
 
@@ -179,11 +309,43 @@ def _remove_tree(path: Path) -> None:
                 time.sleep(0.05)
 
 
+def _run_child(tmp_path: Path, payload: dict[str, Any], timeout_s: float) -> None:
+    """Run one host request in a child process; raise unless it wrote payload["output"]."""
+    request_path = tmp_path / "request.json"
+    target = Path(payload["output"])
+    log = tmp_path / "host.log"
+    request_path.write_text(json.dumps(payload, default=_json_default), encoding="utf-8")
+    kwargs = {"creationflags": sp.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    with log.open("wb") as sink:
+        proc = sp.Popen(
+            [sys.executable, "-B", str(Path(__file__).resolve()), str(request_path)],
+            stdout=sink,
+            stderr=sp.STDOUT,
+            **kwargs,
+        )
+        try:
+            returncode = proc.wait(timeout=timeout_s)
+        except sp.TimeoutExpired:
+            _terminate_process_tree(proc)
+            raise VstHostError(f"VST host timed out after {timeout_s:g} s") from None
+    tail = log.read_bytes()[-LOG_TAIL_BYTES:].decode("utf-8", "replace").strip()
+    refused = tmp_path / "error.txt"
+    if refused.is_file():
+        raise VstHostError(f"VST host refused the track: {refused.read_text(encoding='utf-8')[:LOG_TAIL_BYTES * 2]}")
+    if returncode != 0 or not target.is_file():
+        detail = f" (exit {returncode})"
+        if tail:
+            detail += f": {tail}"
+        raise VstHostError(f"VST host failed{detail}")
+
+
 def run_vst3_track(
     engine: dict[str, Any],
     messages: list[Any],
     duration_s: float,
     timeout: float | None = None,
+    *,
+    rack_name: str | None = None,
 ) -> np.ndarray:
     """Render a VST3 track's raw plug-in output in a child process.
 
@@ -194,44 +356,29 @@ def run_vst3_track(
     places and trims it exactly as it does the in-process result.
     """
     timeout_s = resolve_timeout(timeout)
-    if not engine.get("path"):
-        raise VstHostError("VST host requires an instrument path")
+    if rack_name:
+        path = plugin_paths.rack_file(rack_name)
+    else:
+        engine = plugin_paths.checked_engine({**engine, "type": "vst3"})
+        path = Path(engine["path"])
     tmp_path = Path(tempfile.mkdtemp(prefix="pawmusic-vst-"))
     try:
-        request_path = tmp_path / "request.json"
         target = tmp_path / "out.wav"
-        log = tmp_path / "host.log"
         payload = {
             "mode": "vst3",
-            "path": str(engine["path"]),
+            "path": str(path),
+            "rack_name": rack_name,
             "params": dict(engine.get("params") or {}),
+            "engine": None if rack_name else engine,
             "messages": _messages_to_json(messages),
             "duration_s": float(duration_s),
             "sample_rate": S,
             "num_channels": 2,
             "buffer_size": BLOCK,
             "output": str(target),
+            "error": str(tmp_path / "error.txt"),
         }
-        request_path.write_text(json.dumps(payload, default=_json_default), encoding="utf-8")
-        kwargs = {"creationflags": sp.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-        with log.open("wb") as sink:
-            proc = sp.Popen(
-                [sys.executable, "-B", str(Path(__file__).resolve()), str(request_path)],
-                stdout=sink,
-                stderr=sp.STDOUT,
-                **kwargs,
-            )
-            try:
-                returncode = proc.wait(timeout=timeout_s)
-            except sp.TimeoutExpired:
-                _terminate_process_tree(proc)
-                raise VstHostError(f"VST host timed out after {timeout_s:g} s") from None
-        tail = log.read_bytes()[-LOG_TAIL_BYTES:].decode("utf-8", "replace").strip()
-        if returncode != 0 or not target.is_file():
-            detail = f" (exit {returncode})"
-            if tail:
-                detail += f": {tail}"
-            raise VstHostError(f"VST host failed{detail}")
+        _run_child(tmp_path, payload, timeout_s)
         try:
             out, rate = sf.read(str(target), always_2d=True, dtype="float32")
         except Exception as exc:
@@ -248,5 +395,182 @@ def run_vst3_track(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+def _vst3_track(song_dir: Path, track_id: str) -> dict[str, Any]:
+    import project
+
+    track = project.get_track(project.load_song(Path(song_dir)), track_id)
+    engine = track.get("engine") or {}
+    if not isinstance(engine, dict) or engine.get("type") != "vst3":
+        raise ValueError(f"Track '{track_id}' does not play a VST3 plug-in.")
+    return engine
+
+
+def capture_sound(
+    song_dir: Path,
+    track_id: str,
+    *,
+    preset: Path | None = None,
+    editor: bool = False,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Store the plug-in's current sound in the track, starting from its saved sound and params.
+
+    preset: a .vstpreset for this plug-in; editor: open the plug-in's own window and save on close.
+    The plug-in runs in a child process. Returns a summary of the stored state.
+    """
+    import project
+
+    if bool(preset) == bool(editor):
+        raise ValueError("Choose exactly one of a .vstpreset file or the plug-in editor.")
+    engine = _vst3_track(song_dir, track_id)
+    request: dict[str, Any] = {"mode": "capture", "engine": plugin_paths.checked_engine(engine), "editor": bool(editor)}
+    folded = sorted(engine.get("params") or {})
+    if preset:
+        source = Path(preset).resolve(strict=True)
+        if source.suffix.lower() != ".vstpreset" or not source.is_file():
+            raise ValueError("Choose a .vstpreset file.")
+        if source.stat().st_size > plugin_paths.MAX_STATE_BYTES:
+            raise ValueError(f"Preset is larger than {plugin_paths.MAX_STATE_BYTES} bytes.")
+        request["preset"] = str(source)
+    tmp_path = Path(tempfile.mkdtemp(prefix="pawmusic-vst-"))
+    try:
+        request["output"] = str(tmp_path / "state.json")
+        request["error"] = str(tmp_path / "error.txt")
+        _run_child(tmp_path, request, resolve_timeout(timeout))
+        state = json.loads(Path(request["output"]).read_text(encoding="utf-8"))
+    finally:
+        _remove_tree(tmp_path)
+    plugin_paths.state_bytes({"state": state})
+    # The captured state already holds every parameter value, including edits made after the
+    # old overrides were applied; keeping the overrides would revert those edits on reopen.
+    project.update_track(Path(song_dir), track_id, engine={**engine, "params": {}, "state": state})
+    return {**{key: state[key] for key in ("class_id", "plugin", "sha256", "bytes")}, "params_folded_into_state": folded}
+
+
+def export_sound(song_dir: Path, track_id: str, target: Path) -> dict[str, Any]:
+    """Write the track's saved sound as a .vstpreset other VST3 hosts can load."""
+    data = plugin_paths.state_bytes(_vst3_track(song_dir, track_id))  # the plug-in need not be installed
+    if data is None:
+        raise ValueError(f"Track '{track_id}' has no saved plug-in sound.")
+    target = Path(target)
+    if target.suffix.lower() != ".vstpreset":
+        raise ValueError("Export to a .vstpreset file.")
+    with target.open("xb") as sink:
+        sink.write(data)
+    return {"path": str(target), "bytes": len(data)}
+
+
+def _param_value(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, (str, int, bool))
+
+
+def forget_sound(
+    song_dir: Path,
+    track_id: str,
+    *,
+    drop_invalid: bool = False,
+    timeout: float | None = None,
+) -> list[str]:
+    """Return the track to the plug-in's default sound plus the named params it had before capture.
+
+    The params folded into the saved sound are checked against the installed plug-in in an
+    isolated child first. If any is malformed, no longer exposed or refused by the plug-in,
+    nothing is written unless drop_invalid is set; then those are dropped and returned.
+    Explicit params on the track are kept as they are.
+    """
+    import project
+
+    engine = _vst3_track(song_dir, track_id)
+    state = engine.get("state")
+    folded = state.get("params") if isinstance(state, dict) else None
+    folded = folded if isinstance(folded, dict) else {}
+    explicit = dict(engine.get("params") or {})
+    base = plugin_paths.checked_engine({k: v for k, v in engine.items() if k != "state"})
+    invalid = {str(key): "not a parameter name with a single value" for key, value in folded.items()
+               if key not in explicit and not (isinstance(key, str) and _param_value(value))}
+    candidates = {key: value for key, value in folded.items() if key not in explicit and str(key) not in invalid}
+    if candidates:
+        tmp_path = Path(tempfile.mkdtemp(prefix="pawmusic-vst-"))
+        try:
+            request = {"mode": "check-params", "engine": {**base, "params": {}}, "params": candidates,
+                       "output": str(tmp_path / "check.json"), "error": str(tmp_path / "error.txt")}
+            _run_child(tmp_path, request, resolve_timeout(timeout))
+            invalid.update(json.loads(Path(request["output"]).read_text(encoding="utf-8"))["invalid"])
+        finally:
+            _remove_tree(tmp_path)
+    if invalid and not drop_invalid:
+        listed = "; ".join(f"{key} ({why})" for key, why in sorted(invalid.items()))
+        raise PluginStateError(
+            f"Forgetting the saved sound would restore params the installed plug-in rejects: {listed}. "
+            "Nothing was changed. Keep the saved sound, or run forget-state with --drop-invalid to forget it "
+            "without those params (export-state first keeps a copy of the sound)."
+        )
+    kept = {key: value for key, value in candidates.items() if key not in invalid}
+    project.update_track(Path(song_dir), track_id, engine={**{k: v for k, v in engine.items() if k != "state"},
+                                                           "params": {**kept, **explicit}})
+    return sorted(invalid)
+
+
+def _check_params_child(request: dict[str, Any]) -> int:
+    """Child side of forget: which folded params the installed plug-in does not accept."""
+    plugin = load_configured(request["engine"])
+    known = plugin.parameters
+    invalid: dict[str, str] = {}
+    for key, value in request["params"].items():
+        if key not in known:
+            invalid[key] = "the plug-in has no parameter with this name"
+            continue
+        try:
+            setattr(plugin, key, value)
+        except Exception as exc:
+            invalid[key] = f"refused by the plug-in: {str(exc)[:200]}"
+    Path(request["output"]).write_text(json.dumps({"invalid": invalid}), encoding="utf-8")
+    return 0
+
+
+def cli_main(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="vst_host.py", description="Save and recall a VST3 track's sound.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    cap = sub.add_parser("capture", help="store the plug-in's sound in the track")
+    cap.add_argument("song")
+    cap.add_argument("track")
+    how = cap.add_mutually_exclusive_group(required=True)
+    how.add_argument("--preset", type=Path, help="a .vstpreset saved for this plug-in")
+    how.add_argument("--editor", action="store_true", help="open the plug-in window; closing it saves")
+    cap.add_argument("--timeout", type=float, default=None, help="seconds before the host is stopped")
+    exp = sub.add_parser("export-state", help="write the track's saved sound as a .vstpreset")
+    exp.add_argument("song")
+    exp.add_argument("track")
+    exp.add_argument("output", type=Path)
+    forget = sub.add_parser("forget-state", help="drop the track's saved sound")
+    forget.add_argument("song")
+    forget.add_argument("track")
+    forget.add_argument("--drop-invalid", action="store_true",
+                        help="forget even if some saved params no longer fit the plug-in; they are dropped and listed")
+    forget.add_argument("--timeout", type=float, default=None, help="seconds before the host is stopped")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "capture":
+            result = capture_sound(Path(args.song), args.track, preset=args.preset, editor=args.editor, timeout=args.timeout)
+        elif args.command == "export-state":
+            result = export_sound(Path(args.song), args.track, args.output)
+        else:
+            dropped = forget_sound(Path(args.song), args.track, drop_invalid=args.drop_invalid, timeout=args.timeout)
+            result = {"forgotten": args.track, "dropped_invalid_params": dropped}
+    except (ValueError, OSError, RuntimeError, KeyError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    print(json.dumps({"ok": True, **result}))
+    return 0
+
+
+COMMANDS = ("capture", "export-state", "forget-state")
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in COMMANDS:
+        raise SystemExit(cli_main(sys.argv[1:]))
     raise SystemExit(child_main(sys.argv))

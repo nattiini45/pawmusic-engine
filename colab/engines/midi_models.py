@@ -4,21 +4,250 @@ from __future__ import annotations
 
 import math
 import os
-import shlex
+import signal
 import subprocess as sp
+
+def _open_child(argv: list[str], **kwargs: Any) -> Any:
+    """Launch through the engine's hidden-window helper when it is available."""
+    try:
+        from child_process import open_child
+    except Exception:  # pragma: no cover - a worker without the engine Tools
+        creationflags = kwargs.pop("creationflags", 0)
+        if os.name == "nt" and os.environ.get("PAWMUSIC_STUDIO_CHILD") == "1":
+            creationflags = creationflags | sp.CREATE_NO_WINDOW
+        return sp.Popen(argv, creationflags=creationflags, **kwargs)
+    return open_child(argv, **kwargs)
 from pathlib import Path
 from typing import Any
 
 from .base import ACESTEP_TRACK_CLASSES, EngineAdapter, EngineSpec
 
 
-def _run_template(template: str, **fields: Any) -> None:
-    # Split the configured command first, so prompts and filenames remain data.
-    argv = [arg.format(**fields) for arg in shlex.split(template)]
-    sp.run(argv, check=True)
+# A bound on every spawn: the worker runs one job at a time.
+PROGRAM_TIMEOUT_S = 1800
+
+# The setting names one program the operator chose, and the engine passes only
+# its own fixed options plus paths to files it wrote itself. No value from a
+# request reaches the argument vector or the environment, so which program it
+# is cannot be turned into code execution.
+
+
+_UNSAFE_ARGUMENT_CHARS = set("&|<>^%\"'`\r\n;$()!{}")
+
+
+def _assert_safe_argument(value: str) -> None:
+    for char in value:
+        if char in _UNSAFE_ARGUMENT_CHARS:
+            raise ValueError(
+                f"Refusing to pass {value!r}: it contains {char!r}, which a command line treats as syntax."
+            )
+
+
+def _is_windows_executable(path: str) -> bool:
+    if os.path.splitext(path)[1].lower() not in (".exe", ".com"):
+        return False
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def _windows_job(process: Any) -> Any:
+    """Put the child in a job object that dies with its handle, descendants included."""
+    try:
+        import ctypes
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _Basic),
+                ("IoInfo", ctypes.c_byte * 48),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            return None
+        if not kernel32.AssignProcessToJobObject(job, int(process._handle)):
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _run_hidden(argv: list[str]) -> None:
+    flags = {"creationflags": sp.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    _open_child(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, **flags).wait()
+
+
+def _close_job(job: Any) -> None:
+    if job is None:
+        return
+    try:
+        import ctypes
+
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job)
+    except Exception:
+        pass
+
+
+def _stop_group(pid: int) -> None:
+    # start_new_session makes the child's PID the group ID. The leader
+    # may already be reaped, so looking up its group after wait() fails.
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # No members left.
+
+
+def _kill_tree(process: Any, job: Any = None) -> str:
+    """Terminate the child and its descendants; report how far that reached."""
+    status = "none"
+    if os.name == "nt":
+        if job is not None:
+            try:
+                import ctypes
+
+                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job)
+                status = "tree"
+            except Exception:
+                status = "none"
+        if status != "tree":
+            try:
+                _run_hidden(["taskkill", "/T", "/F", "/PID", str(process.pid)])
+                status = "child"
+            except OSError:
+                pass
+    else:
+        try:
+            _stop_group(process.pid)
+            status = "tree"
+        except OSError:
+            pass
+    try:
+        process.kill()
+        if status == "none":
+            status = "child"
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except sp.TimeoutExpired:
+        return "none"
+    return status
+
+
+def _stopped_message(limit: Any, status: str) -> str:
+    if status == "tree":
+        return f"The configured program did not finish within {limit} seconds and was stopped."
+    return f"The configured program did not finish within {limit} seconds; the program was stopped but processes it started may still be running."
+
+
+def _value_file(work_dir: Path, name: str, value: Any) -> str:
+    folder = Path(work_dir) / "inputs"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (name + ".txt")
+    path.write_text(str(value), encoding="utf-8", newline="\n")
+    return str(path.resolve())
+
+
+def _run_program(program: str, arguments: tuple[str, ...], work_dir: Path, paths: dict[str, str] | None = None, timeout: float = PROGRAM_TIMEOUT_S, **fields: Any) -> None:
+    """Run the configured program with fixed options and generated paths only."""
+    if any(char in program for char in "\r\n\x00"):
+        raise ValueError("The configured program path must be a single line.")
+    if os.name == "nt" and program.count(":") > 1:
+        raise ValueError(f"The configured program names a stream, not a file: {program!r}")
+    rooted = program[:1].isalpha() and program[1:3] in (":\\", ":/") if os.name == "nt" else os.path.isabs(program)
+    if not rooted or program.startswith(("\\\\", "//")):
+        raise ValueError(f"The configured program must be an absolute local path: {program!r}")
+    if not os.path.isfile(program):
+        raise ValueError(f"The configured program was not found: {program!r}")
+    if os.name == "nt":
+        if not _is_windows_executable(program):
+            raise ValueError(f"The configured program is not a Windows executable: {program!r}. A wrapper must be an executable file, not a script.")
+    elif not os.access(program, os.X_OK):
+        raise ValueError(f"The configured program is not executable: {program!r}")
+    if not arguments or not arguments[0].startswith("--"):
+        raise ValueError("The first argument must be a fixed option from the model catalogue.")
+    known_paths = dict(paths or {})
+    argv = [program]
+    generated: set[str] = set()
+    literals = set()
+    for item in arguments:
+        if item.startswith("{") and item.endswith("}"):
+            name = item[1:-1]
+            if name in known_paths:
+                value = str(known_paths[name])
+            elif name in fields:
+                value = _value_file(work_dir, name, fields[name])
+            else:
+                raise ValueError(f"Unknown argument field: {item}")
+            generated.add(value)
+            argv.append(value)
+        else:
+            literals.add(item)
+            argv.append(item)
+    for value in generated:
+        if not os.path.isabs(value) or not os.path.exists(os.path.dirname(value)):
+            raise ValueError(f"A generated argument is not an existing local path: {value!r}")
+    for argument in argv[1:]:
+        if argument not in literals and argument not in generated:
+            raise ValueError(f"Unexpected argument: {argument!r}")
+    for name, value in fields.items():
+        if str(value) and str(value) in argv:
+            raise ValueError(f"A request value reached the argument vector: {name}")
+    for argument in argv:
+        _assert_safe_argument(argument)
+    if os.name == "nt":
+        creationflags = sp.CREATE_NEW_PROCESS_GROUP
+        if os.environ.get("PAWMUSIC_STUDIO_CHILD") == "1":
+            creationflags = creationflags | sp.CREATE_NO_WINDOW
+        flags = {"creationflags": creationflags}
+    else:
+        flags = {"start_new_session": True}
+    # No pipes: a program started by the wrapper must not be able to hold this call open.
+    process = _open_child(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, **flags)
+    job = _windows_job(process) if os.name == "nt" else None
+    try:
+        code = process.wait(timeout=timeout)
+    except sp.TimeoutExpired as exc:
+        status = _kill_tree(process, job)
+        job = None
+        raise ValueError(_stopped_message(timeout, status)) from exc
+    else:
+        if os.name != "nt":
+            _stop_group(process.pid)
+    finally:
+        # Closing the job removes anything the program left behind, and keeps a
+        # long-lived bridge from accumulating handles.
+        _close_job(job)
+    if code:
+        raise sp.CalledProcessError(code, argv)
 
 
 class MoonbeamEngine(EngineAdapter):
+    arguments = ("--prompt-file", "{prompt}", "--bpm-file", "{bpm}", "--output", "{output}")
     spec = EngineSpec(
         name="moonbeam",
         roles=("midi_generate",),
@@ -50,11 +279,12 @@ class MoonbeamEngine(EngineAdapter):
         output_dir.mkdir(parents=True, exist_ok=True)
         out_mid = output_dir / "moonbeam.mid"
         prompt = str(params.get("prompt", ""))
-        _run_template(cmd_tpl, output=str(out_mid), prompt=prompt, bpm=params.get("bpm", 120))
+        _run_program(cmd_tpl, self.arguments, output_dir, paths={"output": str(out_mid)}, prompt=prompt, bpm=params.get("bpm", 120))
         return [{"path": out_mid, "kind": "midi", "metadata": {"engine": "moonbeam"}}]
 
 
 class NotaGenEngine(EngineAdapter):
+    arguments = ("--prompt-file", "{prompt}", "--output", "{output}")
     spec = EngineSpec(
         name="notagen",
         roles=("midi_generate",),
@@ -86,11 +316,12 @@ class NotaGenEngine(EngineAdapter):
         output_dir.mkdir(parents=True, exist_ok=True)
         out_mid = output_dir / "notagen.mid"
         prompt = str(params.get("prompt", ""))
-        _run_template(cmd_tpl, output=str(out_mid), prompt=prompt)
+        _run_program(cmd_tpl, self.arguments, output_dir, paths={"output": str(out_mid)}, prompt=prompt)
         return [{"path": out_mid, "kind": "midi", "metadata": {"engine": "notagen"}}]
 
 
 class AceMusicFlashEngine(EngineAdapter):
+    arguments = ("--prompt-file", "{prompt}", "--output", "{output}")
     spec = EngineSpec(
         name="ace-music-v1-flash",
         roles=("generate", "draft_abc"),
@@ -117,12 +348,13 @@ class AceMusicFlashEngine(EngineAdapter):
         output_dir.mkdir(parents=True, exist_ok=True)
         out_path = output_dir / ("ace_flash.abc" if role == "draft_abc" else "ace_flash.wav")
         prompt = str(params.get("prompt", ""))
-        _run_template(cmd_tpl, output=str(out_path), prompt=prompt)
+        _run_program(cmd_tpl, self.arguments, output_dir, paths={"output": str(out_path)}, prompt=prompt)
         kind = "abc" if role == "draft_abc" else "audio"
         return [{"path": out_path, "kind": kind, "metadata": {"engine": "ace-music-v1-flash"}}]
 
 
 class StableAudioOpenEngine(EngineAdapter):
+    arguments = ("--prompt-file", "{prompt}", "--output", "{output}")
     spec = EngineSpec(
         name="stable-audio-open",
         roles=("generate",),
@@ -149,7 +381,7 @@ class StableAudioOpenEngine(EngineAdapter):
         output_dir.mkdir(parents=True, exist_ok=True)
         out_wav = output_dir / "stable_audio_open.wav"
         prompt = str(params.get("prompt", ""))
-        _run_template(cmd_tpl, output=str(out_wav), prompt=prompt)
+        _run_program(cmd_tpl, self.arguments, output_dir, paths={"output": str(out_wav)}, prompt=prompt)
         return [{"path": out_wav, "kind": "audio", "metadata": {"engine": "stable-audio-open"}}]
 
 
