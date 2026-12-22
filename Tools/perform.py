@@ -21,6 +21,7 @@ import pedalboard
 import soundfile as sf
 from layout import ROOT, D, fx, plugin
 from pedalboard import load_plugin
+from plugin_paths import trusted_file
 
 S = 48000
 BLOCK = 64  # frames per processing block: the grain of the wheel and the controllers
@@ -77,12 +78,15 @@ def play(name, msgs, seconds, params=None, binary=None):
     return out
 
 
+def named_plugin_path(name):
+    if name == "ValhallaSupermassive":
+        return fx
+    return next(f for f in (D / "Dragonfly").rglob(name + ".vst3") if f.is_file())
+
+
 def _vst(spec):
     name = spec["vst"]
-    if name == "ValhallaSupermassive":
-        file = fx
-    else:
-        file = next(f for f in (D / "Dragonfly").rglob(name + ".vst3") if f.is_file())
+    file = named_plugin_path(name)
     p = load_plugin(str(file))
     for k, v in spec.get("params", {}).items():
         if k not in p.parameters:
@@ -98,9 +102,7 @@ def plugin_path(spec):
         raise FileNotFoundError(f"plug-in path must be absolute: {path}")
     if path.anchor.startswith(chr(92) * 2):
         raise ValueError(f"refusing a network plug-in path: {path}")
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    return path
+    return trusted_file(path, "vst3", bundle=True)
 
 
 def _vst_path(spec):
