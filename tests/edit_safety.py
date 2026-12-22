@@ -95,7 +95,7 @@ class EditSafety(unittest.TestCase):
         take = self.root / "takes/first_take.wav"
         take.parent.mkdir(exist_ok=True)
         take.write_bytes(b"keep")
-        with patch.object(ingest.sp, "run") as run:
+        with patch.object(ingest, "run_child") as run:
             for fn, args in [(ingest.import_audio, (take, "first take")), (ingest.record_mic, ("first take", 1, "mic"))]:
                 with self.assertRaises(FileExistsError):
                     fn(self.root, *args)
