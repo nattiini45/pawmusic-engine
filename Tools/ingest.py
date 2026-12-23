@@ -6,33 +6,61 @@ import argparse
 import json
 import math
 import re
-import subprocess as sp
+from child_process import run_child
 from pathlib import Path
 from typing import Any
 
 import midi_ops
 import numpy as np
 import project
+import resampling
 import soundfile as sf
+import timing
 from scipy import ndimage, signal
 
 S = 48000
 
 
+STATS_LEAF = 1 << 20
+
+
 def _audio_stats(path: Path) -> dict[str, Any]:
-    x, sr = sf.read(str(path), always_2d=True, dtype="float32")
-    peak = float(np.max(np.abs(x))) if x.size else 0.0
-    rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if x.size else 0.0
+    with sf.SoundFile(str(path)) as f:
+        sr, channels, frames = f.samplerate, f.channels, f.frames
+        peak, seen = 0.0, 0
+        for x in f.blocks(blocksize=1 << 16, dtype="float32", always_2d=True):
+            peak = max(peak, float(np.max(np.abs(x))))
+            seen += len(x)
+        if seen != frames:
+            raise RuntimeError(f"Imported take {path.name} could not be read back completely.")
+        size = frames * channels
+        rms = float(np.sqrt(_square_sum(f, 0, size) / size)) if size else 0.0
     return {
         "file": str(path),
         "sample_rate": sr,
-        "channels": int(x.shape[1]),
-        "frames": int(len(x)),
-        "duration_s": round(len(x) / sr, 4) if sr else 0.0,
+        "channels": int(channels),
+        "frames": int(frames),
+        "duration_s": round(frames / sr, 4) if sr else 0.0,
         "peak_dbfs": round(float(20.0 * np.log10(max(peak, 1e-12))), 2),
         "rms_dbfs": round(float(20.0 * np.log10(max(rms, 1e-12))), 2),
         "sha256": project.file_sha256(path),
     }
+
+
+def _square_sum(f: sf.SoundFile, lo: int, n: int) -> float:
+    """Sum of squares of interleaved samples lo..lo+n, in the order np.sum of the whole take uses.
+
+    NumPy sums a contiguous float64 array pairwise, halving at a multiple of 8;
+    the same split down to leaves read from the file gives the same bits without
+    holding the take in memory.
+    """
+    if n > STATS_LEAF:
+        half = n // 2 - (n // 2) % 8
+        return _square_sum(f, lo, half) + _square_sum(f, lo + half, n - half)
+    first = lo // f.channels
+    f.seek(first)
+    x = f.read(-(-(lo + n) // f.channels) - first, dtype="float32", always_2d=True).reshape(-1)
+    return np.add.reduce(np.square(x[lo - first * f.channels :][:n], dtype=np.float64))
 
 
 def _new_take(root: Path, safe_name: str) -> Path:
@@ -53,37 +81,15 @@ def import_audio(song_dir: Path, input_audio: Path, name: str, mono: bool = Fals
         raise FileNotFoundError(src)
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "take"
     out = _new_take(root, safe_name)
-    channels = "1" if mono else "2"
-    cp = sp.run(
-        [
-            "ffmpeg",
-            "-n",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(src),
-            "-ar",
-            str(S),
-            "-ac",
-            channels,
-            "-c:a",
-            "pcm_f32le",
-            str(out),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if cp.returncode != 0:
-        raise RuntimeError(f"ffmpeg import failed: {cp.stderr}")
+    try:
+        resampling.decode_48k(src, out, 1 if mono else 2)
+    except RuntimeError as exc:
+        raise RuntimeError(f"ffmpeg import failed: {exc}") from None
     return _audio_stats(out)
 
 
 def list_dshow_devices() -> list[str]:
-    cp = sp.run(
+    cp = run_child(
         ["ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
         capture_output=True,
         text=True,
@@ -106,7 +112,7 @@ def record_mic(song_dir: Path, name: str, seconds: float, device: str) -> dict[s
         raise ValueError("seconds must be > 0")
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "mic_take"
     out = _new_take(root, safe_name)
-    cp = sp.run(
+    cp = run_child(
         [
             "ffmpeg",
             "-n",
@@ -205,11 +211,9 @@ def hum_to_midi(
     if output_mid.exists() or output_mid.is_symlink():
         raise FileExistsError(f"MIDI already exists: {output_mid.name}. Choose a new name.")
     x, sr = sf.read(str(input_wav), always_2d=True, dtype="float32")
-    mono = x.mean(axis=1).astype(np.float64)
-    if sr != S:
-        g = math.gcd(S, sr)
-        mono = signal.resample_poly(mono, S // g, sr // g)
-        sr = S
+    mono = timing.downmix(x).astype(np.float64)
+    mono = resampling.to_48k(mono, sr)
+    sr = S
 
     # Gentle bandpass to focus vocal/hummed fundamental range
     sos = signal.butter(2, [max(40.0, min_hz * 0.75), min(sr * 0.45, max_hz * 2.5)], btype="bandpass", fs=sr, output="sos")

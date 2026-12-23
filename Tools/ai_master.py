@@ -23,7 +23,9 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+from child_process import open_child
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -49,7 +51,7 @@ _INSTALL_STEPS = [
     "The gated stabilityai/stable-audio-open-1.0 VAE; accept its licence on Hugging Face yourself.",
     "google/flan-t5-large for text control.",
     "SonicMaster runs 44.1 kHz stereo in 30-second chunks with 10-second overlap; the command handles that itself.",
-    "Set the environment variable PAWMUSIC_SONICMASTER_CMD to a command with {input}, {output} and {prompt} placeholders, for example: sonicmaster --input {input} --output {output} --prompt {prompt}",
+    "Set the environment variable PAWMUSIC_SONICMASTER_CMD to a command that starts with the absolute path of an executable and uses {input}, {output} and {prompt} as whole arguments, for example: C:/SonicMaster/sonicmaster.exe --input {input} --output {output} --prompt {prompt}. The studio writes the prompt to a file and passes that path, never the text.",
 ]
 
 
@@ -135,71 +137,226 @@ def _split_template(template: str) -> list[str]:
     return out
 
 
-def _run_command(template: str, input_path: Path, output_path: Path, prompt: str) -> None:
-    # Windows sandbox directories can contain literal braces. Substitute only
-    # documented tokens, in one pass so substituted text stays literal.
-    values = {"input": str(input_path), "output": str(output_path), "prompt": prompt}
+_UNSAFE_ARGUMENT_CHARS = set("&|<>^%\"'`\r\n;$()!{}")
+
+
+def _assert_safe_argument(value: str) -> None:
+    for char in value:
+        if char in _UNSAFE_ARGUMENT_CHARS:
+            raise ValueError(
+                f"Refusing to pass {value!r}: it contains {char!r}, which a command line treats as syntax."
+            )
+
+
+def _windows_job(process):
+    """Put the child in a job object that dies with its handle, descendants included."""
+    try:
+        import ctypes
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _Basic),
+                ("IoInfo", ctypes.c_byte * 48),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            return None
+        if not kernel32.AssignProcessToJobObject(job, int(process._handle)):
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _close_job(job) -> None:
+    if job is None:
+        return
+    try:
+        import ctypes
+
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job)
+    except Exception:
+        pass
+
+
+def _stop_group(pid: int) -> None:
+    # start_new_session makes the child's PID the group ID. The leader
+    # may already be reaped, so looking up its group after wait() fails.
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # No members left.
+
+
+def _kill_tree(process, job=None) -> str:
+    """Terminate the child and its descendants; report how far that reached."""
+    status = "none"
+    if os.name == "nt":
+        if job is not None:
+            try:
+                import ctypes
+
+                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job)
+                status = "tree"
+            except Exception:
+                status = "none"
+        if status != "tree":
+            try:
+                open_child(
+                    ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+                ).wait()
+                status = "child"
+            except OSError:
+                pass
+    else:
+        try:
+            _stop_group(process.pid)
+            status = "tree"
+        except OSError:
+            pass
+    try:
+        process.kill()
+        if status == "none":
+            status = "child"
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        return "none"
+    return status
+
+
+def _stopped_message(limit, status: str) -> str:
+    if status == "tree":
+        return f"The SonicMaster command did not finish within {limit} seconds and was stopped."
+    return f"The SonicMaster command did not finish within {limit} seconds; the program was stopped but processes it started may still be running."
+
+
+def _is_local_executable(path: str) -> bool:
+    if any(char in path for char in "\r\n\x00"):
+        return False
+    if os.name == "nt":
+        if not (path[:1].isalpha() and path[1:3] in (":\\", ":/")) or path.startswith(("\\\\", "//")):
+            return False
+        if path.count(":") > 1:
+            return False
+    elif not os.path.isabs(path):
+        return False
+    if not os.path.isfile(path):
+        return False
+    if os.name == "nt":
+        if os.path.splitext(path)[1].lower() not in (".exe", ".com"):
+            return False
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(2) == b"MZ"
+        except OSError:
+            return False
+    return os.access(path, os.X_OK)
+
+
+def _run_command(template: str, input_path: Path, output_path: Path, prompt: str, work_dir: Path) -> None:
+    # Every value that comes from a request is written to a file this engine
+    # creates, and only that path reaches the argument vector. Nothing from a
+    # request is placed in the environment.
+    prompt_file = Path(work_dir) / "prompt.txt"
+    prompt_file.write_text(prompt, encoding="utf-8", newline="\n")
+    generated = {"input": str(input_path), "output": str(output_path), "prompt": str(prompt_file)}
     try:
         if "{input}" not in template or "{output}" not in template:
             raise ValueError("missing input or output")
         argv = []
+        literals = set()
         for part in _split_template(template):
-            token = re.fullmatch(r"(?:--?[\w-]+=)?\{(\w+)\}", part)
-            if token and token[1] not in values:
-                raise ValueError("unknown placeholder")
-            argv.append(re.sub(r"\{(input|output|prompt)\}", lambda m: values[m[1]], part))
+            token = re.fullmatch(r"\{(\w+)\}", part)
+            if token:
+                if token[1] not in generated:
+                    raise ValueError("unknown placeholder")
+                argv.append(generated[token[1]])
+            elif re.search(r"\{(input|output|prompt)\}", part):
+                raise ValueError("a placeholder must be a whole argument")
+            else:
+                literals.add(part)
+                argv.append(part)
+        if not argv or not _is_local_executable(argv[0]):
+            raise ValueError("the command must start with an absolute local path to an executable")
+        for argument in argv[1:]:
+            if argument not in literals and argument not in generated.values():
+                raise ValueError("unexpected argument")
+        if prompt and prompt in argv:
+            raise ValueError("a request value reached the argument vector")
+        for argument in argv:
+            _assert_safe_argument(argument)
     except ValueError as exc:
         raise AiMasterError(
             "ai_unconfigured",
-            _install_hint(f"Missing or unknown placeholder in {ENV_VAR}."),
+            _install_hint(f"Invalid {ENV_VAR}: {exc}."),
         ) from exc
+    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
     try:
-        completed = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=DEFAULT_TIMEOUT_S,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise AiMasterError(
-            "ai_unconfigured",
-            _install_hint(f"{ENV_VAR} command not found: {os.path.basename(argv[0])[:24]}."),
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise AiMasterError(
-            "ai_failed",
-            f"The SonicMaster command did not finish within {DEFAULT_TIMEOUT_S} seconds.",
-        ) from exc
+        # No pipes: a program started by the wrapper must not hold this call open.
+        process = open_child(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+        job = _windows_job(process) if os.name == "nt" else None
     except OSError as exc:
         raise AiMasterError(
             "ai_unconfigured",
             _install_hint(f"{ENV_VAR} could not start: {type(exc).__name__}."),
         ) from exc
-    if completed.returncode != 0:
-        tail = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()
-        tail = tail[-300:]
+    try:
+        code = process.wait(timeout=DEFAULT_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        status = _kill_tree(process, job)
+        job = None
+        raise AiMasterError("ai_failed", _stopped_message(DEFAULT_TIMEOUT_S, status)) from exc
+    else:
+        if os.name != "nt":
+            _stop_group(process.pid)
+    finally:
+        _close_job(job)
+    if code != 0:
         raise AiMasterError(
             "ai_failed",
-            f"The SonicMaster command exited with code {completed.returncode}.",
-            tail,
+            f"The SonicMaster command exited with code {code}.",
         )
 
 
 @contextmanager
 def _publish_lock(folder: Path):
-    # Share the render publisher's lock only for the final hash check and swap.
-    lock = folder / ".publishing"
+    from publication import PublishBusy, publish
     try:
-        lock.mkdir()
-    except FileExistsError as exc:
-        raise AiMasterError("ai_failed", "The render is being published. Try again when it finishes.") from exc
-    try:
-        yield
-    finally:
-        lock.rmdir()
+        with publish(folder) as transaction:
+            # The AI layer never overwrites the deterministic master. Its
+            # metadata is restored on failure and validated against both WAVs.
+            transaction.rolled_back = True
+            yield
+    except PublishBusy as exc:
+        raise AiMasterError("ai_failed", str(exc)) from exc
 
 
 def _partial_render(folder: Path) -> bool:
@@ -346,7 +503,7 @@ def run_master_ai(song_dir: Path | str, tag: str = "studio", prompt: str = "") -
         shutil.copyfile(master, tmp_input)
         source = _validate_wav(tmp_input)
         input_hash = project.file_sha256(tmp_input)
-        _run_command(template, tmp_input, tmp_output, prompt_text)
+        _run_command(template, tmp_input, tmp_output, prompt_text, Path(temp))
         if not tmp_output.is_file():
             raise AiMasterError(
                 "ai_failed",
