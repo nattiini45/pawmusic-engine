@@ -9,7 +9,7 @@ import commands
 EXPECTED = {
     "studio": "plan install check prove",
     "project": ("init status memory add-track update-track remove-track lock unlock verify-locks "
-                "snapshot branch checkout branches log set-sections undo redo restore-snapshot"),
+                "set-tempo snapshot branch checkout branches log set-sections undo redo restore-snapshot"),
     "midi": "inspect from-json to-json transpose slice rearrange split merge quantize humanize validate abc-to-midi",
     "daw": "render export-dawproject export-mmp",
     "ingest": "import-audio devices record hum-to-midi",
