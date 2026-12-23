@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import json
-import secrets
 import subprocess as sp
 import sys
 import tempfile
@@ -49,8 +48,11 @@ for idx, cell in enumerate(code_cells):
 
 bootstrap_path = ROOT / "colab/bootstrap_remote.py"
 ast.parse(bootstrap_path.read_text(encoding="utf-8"), filename=str(bootstrap_path))
+for source in [bootstrap_path.read_text(encoding="utf-8"), *("".join(c["source"]) for c in code_cells)]:
+    assert not any(isinstance(n, ast.Constant) and n.value == "--token" for n in ast.walk(ast.parse(source)))
 
 # Verify CLI parser supports headless start/stop flags
+assert "--token" not in remote.build_parser().format_help()
 p_args = remote.build_parser().parse_args(["start", "--session", "s1", "--gpu", "A100", "--policy", "commercial"])
 assert p_args.cmd == "start" and p_args.session == "s1" and p_args.gpu == "A100"
 p_stop = remote.build_parser().parse_args(["stop", "--session", "s1", "--keep-vm"])
@@ -88,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
     nvme_dir = tmp_path / "worker_nvme"
     (drive_dir / "acestep").mkdir(parents=True, exist_ok=True)
     (drive_dir / "acestep/cached.bin").write_bytes(b"cached-weights-v1")
-    token = secrets.token_urlsafe(24)
+    token = "dummy-credential-for-isolated-loopback-only"
 
     proc = sp.Popen(
         [
@@ -99,8 +101,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "127.0.0.1",
             "--port",
             "0",
-            "--token",
-            token,
+            "--token-stdin",
             "--state-file",
             str(state_file),
             "--work-dir",
@@ -113,11 +114,15 @@ with tempfile.TemporaryDirectory() as tmp:
             "commercial",
             "--enable-test-engine",
         ],
+        stdin=sp.PIPE,
         stdout=sp.PIPE,
         stderr=sp.STDOUT,
         text=True,
     )
     try:
+        assert token not in proc.args
+        proc.stdin.write(token + "\n")
+        proc.stdin.close()
         # Wait for state file to appear
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and not state_file.is_file():
@@ -241,6 +246,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "shutting_down" in cp_stop.stdout
         proc.wait(timeout=10)
         assert proc.returncode == 0
+        assert token not in proc.stdout.read()
         stopped_state = json.loads(state_file.read_text(encoding="utf-8"))
         assert stopped_state["status"] == "stopped" and "token" not in stopped_state
         assert (drive_dir / "acestep/new_ckpt.bin").read_bytes() == b"fresh-ckpt-v2"

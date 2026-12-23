@@ -1,16 +1,123 @@
 """The sample instruments play music of their own: a short piece each, checked note by note.
 
+First the shared sample reader (plugins/common/paw.hpp), compiled with g++ the way the instruments are and read
+on synthetic banks: a read on the bank's own frames is exact, nothing folds back into the audible band at a
+44.1 kHz host or an octave up, the passband stays flat, a short loop plays as its own repetition, a one-shot
+ends where it always did and a glide through the bank's rate keeps its level. `instruments.py reader` runs
+only that part, which needs no installed instrument.
+
 Cedar picks a travelling pattern over four chords with knocks on the body, Willow sings a slurred and
 tongued phrase on each of its bodies and wavers by the wheel, Walnut walks a bass line, Maple bows a
 four-part cadence. Every sounded pitch is found at its place, the joins behave, a repeat is identical,
 and the four together stay finite through the room and the hall.
 """
 
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import mido
 import numpy as np
+from scipy import signal
+
+HARNESS = r"""
+#include "paw.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+// BANK START LEN LOOP AT STEP0 STEP1 FRAMES OUT: one zone of a raw int16 bank read with a step gliding from STEP0 to
+// STEP1, float32 to the file OUT (a file opened binary: a text-mode stdout on Windows would rewrite the bytes)
+int main(int, char** argv) {
+  std::FILE* f = std::fopen(argv[1], "rb");
+  std::vector<int16_t> bank;
+  for (int16_t v; std::fread(&v, 2, 1, f) == 1;) bank.push_back(v);
+  std::fclose(f);
+  const paw::Zone z{std::atoi(argv[2]), std::atoi(argv[3]), 60, 0, 0, std::atoi(argv[4]), 0.f, 1.f};
+  const double s0 = std::atof(argv[6]), s1 = std::atof(argv[7]);
+  const long n = std::atol(argv[8]);
+  paw::Tap tap;
+  tap.open(bank.data(), z, std::atof(argv[5]));
+  std::vector<float> out(n);
+  for (long i = 0; i < n; i++) out[i] = tap.live() ? tap.read(s0 * std::pow(s1 / s0, double(i) / n)) : -2.f;
+  std::FILE* o = std::fopen(argv[9], "wb");
+  std::fwrite(out.data(), 4, out.size(), o);
+  std::fclose(o);
+}
+"""
+
+
+def reader():
+    gxx = shutil.which("g++")
+    assert gxx, "the reader checks need g++ (the compiler the instruments are built with)"
+    rate, N = 48000, 1 << 16
+    win = signal.windows.kaiser(N, 24)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "tap.cpp").write_text(HARNESS, encoding="utf-8")
+        common = Path(__file__).resolve().parents[1] / "plugins" / "common"
+        subprocess.run([gxx, "-std=c++17", "-O2", "-I", str(common), "tap.cpp", "-o", "tap"], cwd=tmp, check=True, timeout=300)
+
+        def read(frames, loop=0, at=0.0, step=1.0, end=None, n=8192 + N):
+            # laid out as bankkit writes a bank: guard frames before and after the zone, the loop's start after a loop
+            tail = frames[len(frames) - loop :][:4] if loop else np.zeros(4)
+            np.concatenate([np.zeros(4), frames, tail]).astype("<i2").tofile(tmp / "bank.raw")
+            cmd = [str(tmp / "tap"), str(tmp / "bank.raw"), "4", str(len(frames)), str(loop), repr(at), repr(step), repr(end or step), str(n), str(tmp / "out.raw")]
+            subprocess.run(cmd, check=True, timeout=300)
+            y = np.fromfile(tmp / "out.raw", np.float32)
+            assert len(y) == n, (len(y), n)
+            return y
+
+        def sine(f, seconds=14):
+            return np.rint(16384 * np.sin(2 * np.pi * f * np.arange(int(seconds * rate)) / rate))
+
+        def heard(y, sr, f):
+            """gain at f (dB re the -6 dBFS input) and the strongest other component from 20 Hz to 20 kHz (dB re f;
+            re the input when f is over the output's Nyquist and should be gone)."""
+            seg = y[8192 : 8192 + N].astype(np.float64) * win
+            X = 20 * np.log10(np.abs(np.fft.rfft(seg)) / (win.sum() / 2) + 1e-30)
+            G = np.fft.rfftfreq(N, 1 / sr)
+            tt = np.arange(N) / sr
+            g = 20 * np.log10(np.hypot(seg @ np.cos(2 * np.pi * f * tt), seg @ np.sin(2 * np.pi * f * tt)) / (win.sum() / 2) / 0.5) if f < sr / 2 else 0.0
+            other = (G > 20) & (G < 20000) & (np.abs(G - f) > 60)
+            return float(g), float(X[other].max() - (g - 6.0206))
+
+        rng = np.random.default_rng(7)
+        noise = rng.integers(-32768, 32768, 48000).astype(np.float64)
+        y = read(noise, at=100.0, step=1.0, n=40000)
+        assert np.array_equal(y, (noise[100:40100] / 32768).astype(np.float32)), "a read on the bank's own frames is not exact"
+        host = rate / 44100
+        gains = {f: heard(read(sine(f), step=host), 44100, f) for f in (1000, 5000, 9000, 12000, 15000, 18000)}
+        octave = heard(read(sine(15000), step=2.0), rate, 30000)[1]
+        print("reader at 44.1 kHz: gain %s dB, worst fold %.1f dBc; 15 kHz an octave up leaves %.1f dB in the audible band" % ({f: round(g, 2) for f, (g, _) in gains.items()}, max(o for _, o in gains.values()), octave))
+        assert all(o < -90 for _, o in gains.values()), "partials fold back into the audible band at a 44.1 kHz host"
+        assert octave < -85, "a partial taken over the output's Nyquist folds back"
+        assert all(abs(g) < 0.05 for g, _ in gains.values()), "the passband is not flat at a 44.1 kHz host"
+        # the check must be able to fail: a tone an octave up is there at its own place
+        assert heard(read(sine(5000), step=2.0), rate, 10000)[0] > -0.05, "the fold check cannot see a tone that stays"
+        # a 9-frame loop after 36 frames of attack plays exactly as that attack and the loop written out
+        attack, cycle = rng.integers(-20000, 20000, 36), rng.integers(-20000, 20000, 9)
+        short = read(np.concatenate([attack, cycle]).astype(np.float64), loop=9, step=2.5, n=4000)
+        long = read(np.concatenate([attack, np.tile(cycle, 2000)]).astype(np.float64), step=2.5, n=4000)
+        print("reader short loop: largest difference from the loop written out %.2e" % np.abs(short - long).max())
+        assert np.abs(short - long).max() < 1e-6, "a short loop does not play as its own repetition"
+        # a one-shot stops where it always did: the read that finds fewer than two frames left returns silence and ends it
+        for at, step in ((0.0, 1.0), (0.25, 1.37), (3.5, 3.9)):
+            alive = int(np.count_nonzero(read(noise[:5000], at=at, step=step, n=6000) != -2))
+            assert alive == int(np.ceil((5000 - 2 - at) / step)) + 1, (at, step, alive)
+        # a glide through the bank's rate (into the widened kernel and back) keeps the level of a 1 kHz tone
+        up = read(sine(1000, 4), step=0.8, end=1.25, n=120000)[2000:-2000].astype(np.float64)
+        level = np.abs(signal.hilbert(up))[10000:-10000]
+        print("reader glide 0.8 to 1.25: level within %.4f dB" % (20 * np.log10(level.max() / level.min())))
+        assert 20 * np.log10(level.max() / level.min()) < 0.01, "the level jumps in a glide"
+
+
+if sys.argv[1:] == ["reader"]:
+    reader()
+    print("PASS reader")
+    sys.exit(0)
+reader()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
 import perform
