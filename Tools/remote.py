@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess as sp
+from child_process import open_child, run_child
 import sys
 import tempfile
 import time
@@ -39,14 +40,28 @@ def _parse_state_file(path: Path) -> tuple[str, str]:
     return str(url).rstrip("/"), str(token)
 
 
+_DISCOVERY_HINT = "Run 'paw remote start', pass --state-file or set PAWMUSIC_WORKER_STATE."
+
+
+def _gdrive_probe(*args: str) -> sp.CompletedProcess[str]:
+    """Run a discovery gdrive call under the shared bound, failing cleanly."""
+    try:
+        return run_child(
+            ["gdrive", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GDRIVE_TIMEOUT_S,
+        )
+    except sp.TimeoutExpired:
+        raise RuntimeError(
+            f"gdrive {' '.join(args[:2])} timed out after {GDRIVE_TIMEOUT_S:g}s. {_DISCOVERY_HINT}"
+        ) from None
+
+
 def _discover_via_gdrive() -> tuple[str, str] | None:
-    cp = sp.run(
-        ["gdrive", "readonly", "search", "--name-exact", "worker_state.json", "--json"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    cp = _gdrive_probe("readonly", "search", "--name-exact", "worker_state.json", "--json")
     if cp.returncode != 0 or not cp.stdout.strip():
         return None
     try:
@@ -64,13 +79,7 @@ def _discover_via_gdrive() -> tuple[str, str] | None:
         return None
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "worker_state.json"
-        dl = sp.run(
-            ["gdrive", "readonly", "download", file_id, "--out", str(out)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        dl = _gdrive_probe("readonly", "download", file_id, "--out", str(out))
         if dl.returncode != 0 or not out.is_file():
             return None
         return _parse_state_file(out)
@@ -101,9 +110,7 @@ def discover_worker(
     found = _discover_via_gdrive()
     if found is not None:
         return found
-    msg = (
-        "No remote worker discovered. Run 'paw remote start', pass --url/--token or --state-file, or set PAWMUSIC_WORKER_STATE."
-    )
+    msg = f"No remote worker discovered. {_DISCOVERY_HINT}"
     if local_err is not None:
         msg += f" (local state ignored: {local_err})"
     raise RuntimeError(msg)
@@ -222,8 +229,8 @@ class RemoteClient:
 
 
 def _client_from_args(args: argparse.Namespace) -> RemoteClient:
-    url, tok = discover_worker(args.url, args.token, args.state_file)
-    if not (args.url and args.token) and not (os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN")):
+    url, tok = discover_worker(state_file=args.state_file)
+    if not (os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN")):
         st_path = Path(args.state_file) if args.state_file else (
             Path(os.environ["PAWMUSIC_WORKER_STATE"]) if os.environ.get("PAWMUSIC_WORKER_STATE") else DEFAULT_LOCAL_STATE
         )
@@ -478,10 +485,23 @@ def remote_midi_gen(
                          engine={"type": "synth", "name": synth, "preset": None, "params": {}})
 
 
+GDRIVE_TIMEOUT_S = 120.0
+
+
 def _gdrive_run(*args: str) -> str:
     last_err = ""
     for attempt in range(5):
-        cp = sp.run(["gdrive", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        try:
+            cp = run_child(
+                ["gdrive", *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=GDRIVE_TIMEOUT_S,
+            )
+        except sp.TimeoutExpired:
+            raise RuntimeError(f"gdrive {' '.join(args)} timed out after {GDRIVE_TIMEOUT_S:g}s") from None
         if cp.returncode == 0:
             return cp.stdout.strip()
         last_err = cp.stderr or cp.stdout
@@ -571,7 +591,7 @@ def _run_colab(
     input_text: str | None = None,
     timeout: float | None = None,
 ) -> sp.CompletedProcess[str]:
-    cp = sp.run(
+    cp = run_child(
         [colab_bin, *args],
         input=input_text,
         capture_output=True,
@@ -591,7 +611,7 @@ def _ensure_colab_ssh_key() -> Path:
     base.mkdir(parents=True, exist_ok=True)
     key_path = base / "colab_id_ed25519"
     if not key_path.is_file():
-        sp.run(
+        run_child(
             ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", "pawmusic-colab"],
             check=True,
             capture_output=True,
@@ -663,7 +683,7 @@ def _start_ssh_tunnel(
 
     fh = log_file.open("w", encoding="utf-8")
     try:
-        proc = sp.Popen(ssh_cmd, stdout=fh, stderr=sp.STDOUT, **kwargs)
+        proc = open_child(ssh_cmd, stdout=fh, stderr=sp.STDOUT, **kwargs)
     finally:
         fh.close()
 
@@ -833,7 +853,7 @@ def stop_colab_session(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     local_state = args.state_file or Path(os.environ.get("PAWMUSIC_WORKER_STATE") or DEFAULT_LOCAL_STATE)
-    direct = bool((args.url and args.token) or (os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN")))
+    direct = bool(os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN"))
     if direct and (args.session or args.state_file):
         raise ValueError("Choose a direct worker or a Colab session, not both")
     managed = not direct and local_state.is_file()
@@ -876,8 +896,6 @@ def stop_colab_session(
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="PawMusic remote Colab GPU client")
-    ap.add_argument("--url")
-    ap.add_argument("--token")
     ap.add_argument("--state-file", type=Path)
     sub = ap.add_subparsers(dest="cmd", required=True)
 

@@ -7,13 +7,14 @@ import math
 import os
 from pathlib import Path
 import subprocess as sp
+from child_process import open_child, run_child
 import tempfile
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import resample_poly
 
 import project
+import resampling
 import versions
 from spleeter_local import PARTS, RATE
 from vst_host import _terminate_process_tree
@@ -33,7 +34,7 @@ def configuration():
 def _run(python, model, source, output):
     command = [str(python), "-I", "-B", str(Path(__file__).with_name("spleeter_local.py")),
                str(source), str(model), str(output)]
-    with sp.Popen(command, cwd=output, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True,
+    with open_child(command, cwd=output, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True,
                   encoding="utf-8", errors="replace", start_new_session=os.name != "nt") as child:
         try:
             _, error = child.communicate(timeout=1500)
@@ -45,11 +46,22 @@ def _run(python, model, source, output):
 
 
 def _decode(source, destination, rate):
-    result = sp.run(["ffmpeg", "-nostdin", "-v", "error", "-n", "-protocol_whitelist", "file",
+    if rate == 48000:
+        try:
+            resampling.decode_48k(source, destination, 2, before_input=("-protocol_whitelist", "file"),
+                                  select=("-map", "0:a:0"), timeout=180)
+        except RuntimeError as exc:
+            raise ValueError("Could not decode the local recording. " + str(exc)) from None
+        return _check_decoded(destination)
+    result = run_child(["ffmpeg", "-nostdin", "-v", "error", "-n", "-protocol_whitelist", "file",
                      "-i", str(source), "-map", "0:a:0", "-ar", str(rate), "-ac", "2",
                      "-c:a", "pcm_f32le", str(destination)], capture_output=True, timeout=180)
     if result.returncode:
         raise ValueError("Could not decode the local recording. " + result.stderr.decode(errors="replace")[-300:])
+    return _check_decoded(destination)
+
+
+def _check_decoded(destination):
     info = sf.info(destination)
     if not info.frames or any(not np.isfinite(block).all() for block in sf.blocks(destination, blocksize=65536)):
         raise ValueError("The recording contains no usable audio.")
@@ -61,7 +73,7 @@ def _import_part(path, target, expected, length):
     if info.samplerate != RATE or info.channels != 2 or info.frames != expected or info.subtype != "PCM_32":
         raise ValueError(f"Invalid or incomplete stem {path.stem}. No song was created.")
     audio, _ = sf.read(path, dtype="float32")
-    converted = resample_poly(audio * 4, 160, 147, axis=0)
+    converted = resampling.to_48k(audio * 4, RATE)
     if abs(len(converted) - length) > 2 or not np.isfinite(converted).all():
         raise ValueError("The separated tracks do not match the recording length.")
     if len(converted) < length:

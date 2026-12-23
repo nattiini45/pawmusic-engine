@@ -12,10 +12,11 @@ attempts. They do not say whether an instrument sounds like the one on the recor
 import argparse
 import json
 import re
-import subprocess as sp
+from child_process import run_child
 from pathlib import Path
 
 import numpy as np
+import resampling
 import soundfile as sf
 from scipy import ndimage, signal
 
@@ -28,8 +29,7 @@ def decode(path, start, seconds):
     x, s = sf.read(str(path), always_2d=True, dtype="float64")
     if x.shape[1] == 1:
         x = np.repeat(x, 2, axis=1)
-    if s != S:
-        x = signal.resample_poly(x, S, s, axis=0)
+    x = resampling.to_48k(x, s)
     a = int(round(start * S))
     b = len(x) if seconds is None else a + int(round(seconds * S))
     return x[a:b, :2]
@@ -45,7 +45,7 @@ def rms(v):
 
 def loudness(x):
     raw = ["-f", "f32le", "-ar", str(S), "-ac", "2"]
-    r = sp.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", *raw, "-i", "-", "-af", "ebur128=peak=true", "-f", "null", "-"], input=x.astype("<f4").tobytes(), capture_output=True)
+    r = run_child(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", *raw, "-i", "-", "-af", "ebur128=peak=true", "-f", "null", "-"], input=x.astype("<f4").tobytes(), capture_output=True)
     full = r.stderr.decode(errors="ignore")
     if r.returncode or "Summary:" not in full:
         raise RuntimeError(f"ffmpeg ebur128 failed: {full[-300:]}")
