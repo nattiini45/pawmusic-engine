@@ -1,5 +1,5 @@
 import os
-import subprocess as sp
+from child_process import run_child
 
 from layout import ROOT, D, cfg, config
 
@@ -184,7 +184,7 @@ def bounce(path, wav):
     config()
     if wav.exists():
         raise FileExistsError(wav)
-    cp = sp.run(
+    cp = run_child(
         [
             lm,
             "-c",

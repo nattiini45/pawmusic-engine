@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess as sp
+from child_process import run_child
 import sys
 import tempfile
 import zipfile
@@ -94,10 +95,10 @@ def obtain(path, spec, *, offline):
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         partial = Path(tmp) / path.name
         if spec.get("url"):
-            sp.run(["curl.exe", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--retry", "2",
+            run_child(["curl.exe", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--retry", "2",
                     "--max-time", "600", "--output", partial, spec["url"]], check=True, timeout=1900)
         else:
-            sp.run(["gh", "release", "download", TAG, "--repo", REPO, "--pattern", path.name, "--dir", tmp],
+            run_child(["gh", "release", "download", TAG, "--repo", REPO, "--pattern", path.name, "--dir", tmp],
                    check=True, timeout=1800)
         validate(partial, spec)
         if path.exists():
@@ -144,7 +145,7 @@ def seven_zip():
 def extract_lmms(archive, root, files):
     # Never run the NSIS installer. Ignore installer helpers, demos and uninstaller.
     with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
-        sp.run([seven_zip(), "x", "-o" + tmp, archive], check=True, timeout=240, stdout=sp.DEVNULL)
+        run_child([seven_zip(), "x", "-o" + tmp, archive], check=True, timeout=240, stdout=sp.DEVNULL)
         for name in files:
             src = checked_path(Path(tmp).resolve(), name.removeprefix("LMMS/"))
             dest = checked_path(root, name)

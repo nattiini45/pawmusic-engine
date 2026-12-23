@@ -9,7 +9,7 @@ install NAME  copy the last probed build into the runtime; refuses to replace an
 import argparse
 import hashlib
 import shutil
-import subprocess as sp
+from child_process import run_child
 import sys
 
 from layout import ROOT, D, plugin
@@ -31,7 +31,7 @@ mark = out / (name + ".latest")
 
 
 def probe(target):
-    sp.run([sys.executable, "-B", src / "probe.py", target], check=True, timeout=900)
+    run_child([sys.executable, "-B", src / "probe.py", target], check=True, timeout=900)
 
 
 if args.action == "build":
@@ -63,7 +63,7 @@ if args.action == "build":
         where = out / ("%s.bank-%s" % (name, recipe))
 
     def run(*cmd, cwd=folder, timeout=140):
-        sp.run(cmd, cwd=cwd, check=True, timeout=timeout)
+        run_child(cmd, cwd=cwd, check=True, timeout=timeout)
 
     if not (where / (bank + ".o")).is_file():
         where.mkdir(exist_ok=True)
