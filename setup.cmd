@@ -6,6 +6,11 @@ set "PYTHONPATH="
 set "OMP_NUM_THREADS=1"
 set "OPENBLAS_NUM_THREADS=1"
 set "P=.venv\Scripts\python.exe"
+node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)" >nul 2>nul || (
+    echo PawMusic Studio requires Node.js 22 or newer on PATH. See STUDIO.md.
+    exit /b 1
+)
+if /i "%~1"=="--check-node" exit /b 0
 if defined PAWMUSIC_HOME (
     echo Unset PAWMUSIC_HOME and start from a clean checkout. See STUDIO.md.
     exit /b 1

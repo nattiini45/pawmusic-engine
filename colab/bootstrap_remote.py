@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import shutil
 import subprocess as sp
 import time
@@ -118,7 +117,7 @@ if tunnel_mode == "cloudflared":
         log_tail = CLOUDFLARED_LOG.read_text(encoding="utf-8", errors="replace")[-1000:] if CLOUDFLARED_LOG.is_file() else ""
         raise RuntimeError(f"Timed out waiting for cloudflared URL:\n{log_tail}")
 
-bearer_token = secrets.token_urlsafe(32)
+# The worker generates its credential and writes it to its private state file.
 cmd = [
     str(acestep_py),
     "-u",
@@ -127,8 +126,6 @@ cmd = [
     "127.0.0.1",
     "--port",
     str(PORT),
-    "--token",
-    bearer_token,
     "--public-url",
     public_url,
     "--state-file",

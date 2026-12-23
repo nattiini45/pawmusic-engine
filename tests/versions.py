@@ -1,13 +1,16 @@
 """Synthetic version and history regression checks. Never opens a real song."""
 from pathlib import Path
+import subprocess
 import tempfile
 import sys
 import json
 
 import soundfile as sf
 import numpy as np
+from scipy import signal
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
+import daw
 import project
 import remote
 import midi_ops
@@ -98,6 +101,7 @@ def verify(root):
     assert len(list((root / ".pawmusic/objects").glob("*.wav"))) == 3
     settings = versions.comparison_state(root)
     assert settings["pins"] == [a["commit"], b["commit"]]
+    assert settings.get("replay", False) is False, "replay stays off until chosen"
     assert sf.info(versions.audio_path(root, a["audio"])).frames == 96000
     legacy = project.load_song(root)
     legacy["tracks"]["test"]["source"] = str(source)
@@ -119,8 +123,11 @@ def missing(root):
     path = root / "midi/bass.mid"
     midi_ops.write_midi(midi_ops.MidiDocument(960, 120, (4, 4), [midi_ops.Note(0, 1, 45, 80)], []), path)
     notes = path.read_bytes()
-    project.add_track(root, "bass", "midi", "midi/bass.mid",
-                      engine={"type": "vst3", "path": str(root / "absent.vst3")})
+    project.add_track(root, "bass", "midi", "midi/bass.mid")
+    # Simulate opening a project saved on another machine.
+    legacy = project.load_song(root)
+    legacy["tracks"]["bass"]["engine"] = {"type": "vst3", "path": str(root / "absent.vst3")}
+    project.save_song(root, legacy)
     snap = versions.save(root, "Missing instrument")
     assert snap["partial"] and snap["failed"] == ["bass"] and snap["warning"]
     assert not list((root / ".pawmusic/versions").glob("*.json"))
@@ -136,8 +143,420 @@ def missing(root):
     assert main["tracks"]["bass"]["engine"]["type"] == "vst3"
 
 
+def bundles(root):
+    """A host that validates VST3 bundle folders is asked to, so a valid bundle is never reported missing."""
+    (root / "Synth.vst3" / "Contents").mkdir(parents=True)
+    song = {"tracks": {"lead": {"kind": "midi", "engine": {"type": "vst3", "path": str(root / "Synth.vst3")}}}}
+    original = versions.plugin_paths.trusted_file
+
+    def bundle_host(value, kind, bundle=False):
+        path = Path(value)
+        if path.is_dir() and not bundle:
+            raise ValueError("Expected a regular .vst3 file.")
+        return path
+
+    try:
+        versions.plugin_paths.trusted_file = bundle_host
+        assert versions.missing_instruments(song) == []
+        versions.plugin_paths.trusted_file = lambda value, kind: original(value, kind)
+        assert [item["track"] for item in versions.missing_instruments(song)] == ["lead"]
+    finally:
+        versions.plugin_paths.trusted_file = original
+
+
+def restore_routing(root):
+    """Restore writes what compare plays, and archived locks with legacy absolute sources still verify."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60, 64, 67, 72])
+    project.add_track(root, "keys", "midi", "midi/keys.mid", sends={"room": -10.0})
+    roomy = versions.save_tracks(root, ["keys"], "Roomy keys")
+    song = project.load_song(root)
+    song["returns"].pop("room")
+    song["tracks"]["keys"]["sends"] = {}
+    project.save_song(root, song)
+    heard = versions.prepare_pane(root, roomy["ref"], None, "mix")
+    done = versions.restore_scope(root, roomy["ref"], ["keys"])
+    restored = project.load_song(root)["tracks"]["keys"]
+    assert set(restored.get("sends") or {}) <= set(project.load_song(root)["returns"]), restored
+    assert any("room" in w for w in done["warnings"]) and any("room" in w for w in heard["warnings"]), done
+
+    legacy = project.load_song(root)
+    legacy["tracks"]["keys"]["source"] = str((root / "midi/keys.mid").resolve())
+    project.save_song(root, legacy)
+    project.lock_track(root, "keys")
+    archived = versions.save(root, "Locked legacy keys")["commit"]
+    project.unlock_track(root, "keys")
+    _notes(root / "midi/keys.mid", [48, 50, 52, 53])
+    versions.restore_scope(root, archived, ["keys"])
+    assert midi_ops.read_midi(root / project.load_song(root)["tracks"]["keys"]["source"]).notes[0].pitch == 60
+
+
+def restore_automated_routing(root):
+    """A send that exists only as automation is dropped too once its return is gone."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60, 64, 67, 72])
+    project.add_track(root, "keys", "midi", "midi/keys.mid")
+    song = project.load_song(root)
+    song["tracks"]["keys"]["automation"] = {"sends": {"room": [[0, -10.0]]}}
+    project.save_song(root, song)
+    saved = versions.save_tracks(root, ["keys"], "Automated room")
+    song = project.load_song(root)
+    song["returns"].pop("room")
+    song["tracks"]["keys"].pop("automation")
+    project.save_song(root, song)
+    heard = versions.prepare_pane(root, saved["ref"], None, "mix")
+    done = versions.restore_scope(root, saved["ref"], ["keys"])
+    restored = project.load_song(root)["tracks"]["keys"]
+    assert not (restored.get("automation") or {}).get("sends"), restored
+    assert any("room" in w for w in done["warnings"]) and any("room" in w for w in heard["warnings"]), done
+
+
+def tempo_key(root):
+    """A tempo copy is cached by both tempos: the same mix heard from another tempo is another copy."""
+    project.init_song(root, bars=1)
+    sf.write(root / "stems/tone.wav", 0.2 * np.sin(np.arange(96000) * 0.06), 48000, subtype="FLOAT")
+    project.add_track(root, "tone", "stem", "stems/tone.wav")
+    entry = versions.bridge_prepare(root, {"ref": "current"})
+    for source in (120, 100, 120):
+        made = versions.at_tempo(root, {**entry, "bpm": source}, 80)
+        assert abs(made["seconds"] - entry["seconds"] * source / 80) < 1e-3, (source, made["seconds"])
+
+
+def engine_change(root):
+    """A mix cached by one engine is not served by another."""
+    project.init_song(root, bars=1)
+    sf.write(root / "stems/tone.wav", 0.2 * np.sin(np.arange(96000) * 0.06), 48000, subtype="FLOAT")
+    project.add_track(root, "tone", "stem", "stems/tone.wav")
+    whole = versions.save(root, "Whole")["commit"]
+    part = versions.save_tracks(root, ["tone"], "Part")["ref"]
+    renders, mix, hashed = [], versions._mix, daw._engine_source_hash
+
+    def heard():
+        for ref in (whole, part):
+            entry = versions.prepare_pane(root, ref)
+        versions.at_tempo(root, entry, 90)
+        return len(renders), len(list((root / ".pawmusic/versions").glob("tempo-*.json")))
+
+    versions._mix = lambda *args: renders.append(1) or mix(*args)
+    try:
+        first = heard()
+        assert heard() == first, "the same engine reuses its copies"
+        daw._engine_source_hash = lambda: "another engine"
+        assert heard() == (first[0] + 2, first[1] + 1), (first, len(renders))
+    finally:
+        versions._mix, daw._engine_source_hash = mix, hashed
+
+
+def bare_restore(root):
+    """A whole-song snapshot taken before any comparison still restores a track."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60, 64, 67, 72])
+    project.add_track(root, "keys", "midi", "midi/keys.mid")
+    saved = project.snapshot(root, "Keys")
+    assert not (root / ".pawmusic").exists()
+    _notes(root / "midi/keys.mid", [48, 50, 52, 53])
+    versions.restore_scope(root, saved, ["keys"])
+    assert midi_ops.read_midi(root / "midi/keys.mid").notes[0].pitch == 60
+
+
+LOCKER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import project
+project.SONG_LOCK_TIMEOUT_S = 0.2
+try:
+    project.lock_track(sys.argv[2], "keys")
+    print("locked")
+except project.SongBusyError:
+    print("busy")
+"""
+
+
+def restore_lock_race(root):
+    """A lock another process saves is never overwritten by a restore that checked before it."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60, 64, 67, 72])
+    project.add_track(root, "keys", "midi", "midi/keys.mid")
+    saved = versions.save_tracks(root, ["keys"], "Keys")
+    _notes(root / "midi/keys.mid", [48, 50, 52, 53])
+    newer = (root / "midi/keys.mid").read_bytes()
+    seen, matches = [], versions._matches
+
+    def lock_after_the_check(*args):
+        out = subprocess.run([sys.executable, "-B", "-c", LOCKER, str(Path(versions.__file__).parent), str(root)],
+                             capture_output=True, text=True, check=True, timeout=60)
+        seen.append(out.stdout.strip())
+        return matches(*args)
+
+    versions._matches = lock_after_the_check
+    try:
+        versions.restore_scope(root, saved["ref"], ["keys"])
+    finally:
+        versions._matches = matches
+    if seen == ["locked"]:
+        assert (root / "midi/keys.mid").read_bytes() == newer, "restore overwrote a locked track"
+        assert project.load_song(root)["tracks"]["keys"].get("locked"), "restore removed the lock"
+    else:
+        assert seen == ["busy"], seen
+
+
+def _notes(path, pitches, length=1.0):
+    notes = [midi_ops.Note(beat, length, pitch, 96) for beat, pitch in enumerate(pitches)]
+    midi_ops.write_midi(midi_ops.MidiDocument(960, 120, (4, 4), notes, []), path)
+
+
+def _session(root):
+    """Everything compare must leave alone: files, branch, index, status and undo history."""
+    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*")
+             if p.is_file() and p.relative_to(root).parts[0] not in (".git", ".pawmusic", "renders")
+             and "blobs" not in p.parts}
+    return (files, project._git(root, "ls-files", "--stage").stdout, project._git(root, "rev-parse", "HEAD").stdout,
+            project.current_branch(root), project._git(root, "status", "--porcelain").stdout,
+            project._git(root, "for-each-ref", "refs/heads").stdout)
+
+
+def _content(state):
+    files = state[0] if isinstance(state, tuple) else _session(state)[0]
+    return {k: v for k, v in files.items() if not k.startswith(".paw_cache/")}
+
+
+def scoped(root):
+    project.init_song(root, bars=2)
+    _notes(root / "midi/bass.mid", [36, 36, 43, 41, 36, 36, 43, 41])
+    _notes(root / "midi/keys.mid", [60, 64, 67, 72, 67, 64, 60, 64], 0.5)
+    sf.write(root / "stems/loop.wav", np.sin(np.arange(96000) * 0.05) * np.linspace(0.3, 0, 96000), 48000, subtype="FLOAT")
+    project.add_track(root, "bass", "midi", "midi/bass.mid", engine={"type": "synth", "name": "sub_bass"})
+    project.add_track(root, "keys", "midi", "midi/keys.mid", sends={"room": -10.0})
+    project.add_track(root, "loop", "stem", "stems/loop.wav", gain_db=-6)
+    song = project.load_song(root)
+    song["master"].update(ceiling_db=None, tail_pad_s=0,
+                          sidechain={"key_track": "bass", "targets": {"keys": 0.4}, "attack_ms": 5, "release_ms": 80})
+    project.save_song(root, song)
+    full_a = versions.save(root, "Song A")
+    clean = _session(root)
+    bass_a = versions.save_tracks(root, ["bass"], "Round bass")
+    assert _session(root) == clean, "a track snapshot changed the open song"
+    assert bass_a["line"] == "bass" and bass_a["revision"] == 1 and bass_a["scope"] == "tracks"
+    assert "warning" not in bass_a, bass_a
+    try:
+        versions.require_song_scope(root, bass_a["commit"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a track snapshot was accepted for a whole-song branch")
+    versions.require_song_scope(root, full_a["commit"])
+    branches = project.list_branches(root)
+    try:
+        project.restore_snapshot(root, bass_a["commit"])
+    except Exception:
+        pass
+    else:
+        raise AssertionError("the native restore branched from a track snapshot")
+    assert project.list_branches(root) == branches and _session(root) == clean
+
+    _notes(root / "midi/bass.mid", [31, 43, 31, 43, 38, 50, 38, 50], 0.5)
+    project.record_state(root, "busier bass")
+    bass_b = versions.save_tracks(root, ["bass"], "Octave bass")
+    group = versions.save_tracks(root, ["bass", "keys"], "Groove", name="Rhythm")
+    assert (bass_b["line"], bass_b["revision"], group["line"], group["revision"]) == ("bass", 2, "rhythm", 1)
+    parent = project._git(root, "rev-parse", f"{bass_b['commit']}^").stdout.strip()
+    assert parent.startswith(project._git(root, "rev-parse", bass_a["commit"]).stdout.strip()[:7])
+    assert project._git(root, "log", "--format=%s", "HEAD").stdout.splitlines()[0] == "Song A"
+    listed = versions.list_snapshots(root)["snapshots"]
+    lines = {(i["ref"], i.get("line"), i.get("revision"), i["scope"]) for i in listed}
+    assert {(bass_a["ref"], "bass", 1, "tracks"), (bass_b["ref"], "bass", 2, "tracks"),
+            (group["ref"], "rhythm", 1, "tracks"), (full_a["commit"], None, None, "song")} <= lines, lines
+    assert not any(i["ref"] in (bass_a["ref"], group["ref"]) for i in versions.list_versions(root))
+
+    # Unsaved edits on top: a third bass and a quieter loop.
+    _notes(root / "midi/bass.mid", [48, 47, 45, 43, 41, 40, 38, 36], 0.25)
+    project.update_track(root, "loop", gain_db=-9)
+    dirty = _session(root)
+    pane = {name: versions.prepare_pane(root, ref, tracks, context) for name, ref, tracks, context in (
+        ("a", bass_a["ref"], None, "solo"), ("b", bass_b["ref"], None, "solo"), ("now", "current", ["bass"], "solo"),
+        ("a_mix", bass_a["ref"], None, "mix"), ("song_bass", full_a["commit"], ["bass"], "solo"),
+        ("group", group["ref"], None, "solo"), ("group_keys", group["ref"], ["keys"], "mix"))}
+    assert _session(root) == dirty, "comparison changed the open song"
+    audio = {name: entry["audio"] for name, entry in pane.items()}
+    assert len({audio["a"], audio["b"], audio["now"], audio["a_mix"]}) == 4, audio
+    # A selection renders exactly what the whole-song snapshot holds for that part.
+    assert audio["a"] == audio["song_bass"], "track snapshot audio differs from the same part of the song snapshot"
+    # Each pane names every track its version holds, also while it plays only some of them.
+    full_tracks = list(json.loads(versions._blob(root, full_a["commit"], "song.json"))["tracks"])
+    assert "bass" in full_tracks and len(full_tracks) > 1, full_tracks
+    assert pane["song_bass"]["available"] == full_tracks == versions.prepare_pane(root, full_a["commit"])["available"]
+    assert pane["a"]["available"] == ["bass"] and pane["group"]["available"] == pane["group_keys"]["available"] == group["tracks"]
+    assert pane["now"]["available"] == list(project.load_song(root)["tracks"])
+    assert [lane["id"] for lane in pane["a"]["lanes"]] == ["bass"] and pane["a"]["scope"]["tracks"] == ["bass"]
+    assert [lane["id"] for lane in pane["a_mix"]["lanes"]] == ["bass", "keys", "loop"]
+    assert {lane["id"]: lane["match"] for lane in pane["a_mix"]["lanes"]} == {"bass": "same", "keys": "current", "loop": "current"}
+    assert all(max(lane["peaks"]) > 0.01 for lane in pane["a_mix"]["lanes"]) and len(pane["a"]["peaks"]) == versions.PEAK_BUCKETS
+    assert not any("Ducking" in w for w in pane["group_keys"]["warnings"])
+    solo_keys = versions.prepare_pane(root, group["ref"], ["keys"], "solo")
+    assert any("Ducking from bass is off" in w for w in solo_keys["warnings"]), solo_keys["warnings"]
+    a_wave = sf.read(versions.audio_path(root, audio["a"]))[0]
+    b_wave = sf.read(versions.audio_path(root, audio["b"]))[0]
+    assert np.abs(a_wave[: len(b_wave)] - b_wave[: len(a_wave)]).max() > 0.05
+    # The in-mix pane hears the working loop level, not the snapshot's.
+    assert versions.prepare_pane(root, bass_a["ref"], None, "mix")["audio"] == audio["a_mix"]
+
+    # Renamed and removed tracks, and a return the current mix no longer has.
+    song = project.load_song(root)
+    song["tracks"]["keys2"] = dict(song["tracks"].pop("keys"), id="keys2")
+    song["returns"].pop("room")
+    song["tracks"]["keys2"]["sends"] = {}
+    project.save_song(root, song)
+    renamed = versions.prepare_pane(root, group["ref"], None, "mix")
+    matches = {lane["id"]: (lane["from"], lane["match"]) for lane in renamed["lanes"]}
+    assert matches["keys2"] == ("keys", "renamed") and "keys" not in matches, matches
+    assert any("room skipped" in w for w in renamed["warnings"]) and any("now named keys2" in w for w in renamed["warnings"])
+    project.undo(root)
+    project.remove_track(root, "bass")
+    added = versions.prepare_pane(root, bass_b["ref"], None, "mix")
+    assert {lane["id"]: lane["match"] for lane in added["lanes"]}["bass"] == "added"
+    project.undo(root)
+
+    # Restore one track: unrelated unsaved edits survive, one undo step reverts it.
+    project.record_state(root, "unsaved bass and loop")
+    before = _session(root)
+    keys_edit = project.load_song(root)["tracks"]["loop"]["gain_db"]
+    journal = json.loads((root / project.HISTORY_DIR / "journal.json").read_text(encoding="utf-8"))
+    restored = versions.restore_scope(root, bass_a["ref"], ["bass"])
+    assert restored["restored"] == [{"track": "bass", "from": "bass", "match": "same", "source": "midi/bass.mid"}]
+    assert (root / "midi/bass.mid").read_bytes() == versions._blob(root, bass_a["commit"], "midi/bass.mid")
+    song = project.load_song(root)
+    assert song["tracks"]["loop"]["gain_db"] == keys_edit and set(song["tracks"]) == {"bass", "keys", "loop"}
+    assert project._git(root, "rev-parse", "HEAD").stdout == before[2] and project.current_branch(root) == before[3]
+    assert versions.prepare_pane(root, "current", ["bass"], "solo")["audio"] == audio["a"]
+    after = json.loads((root / project.HISTORY_DIR / "journal.json").read_text(encoding="utf-8"))
+    assert after["index"] == journal["index"] + 1 == len(after["states"]) - 1
+    assert after["states"][-1]["label"] == "Restore bass from bass r1"
+    project.undo(root)
+    assert _content(root) == _content(before), "undo did not return the exact pre-restore song"
+    # A stem restore keeps the replaced audio for undo.
+    loop_now = (root / "stems/loop.wav").read_bytes()
+    sf.write(root / "stems/loop.wav", np.zeros((4800, 1)), 48000, subtype="FLOAT")
+    project.record_state(root, "silence loop")
+    silent = (root / "stems/loop.wav").read_bytes()
+    versions.restore_scope(root, full_a["commit"], ["loop"])
+    assert (root / "stems/loop.wav").read_bytes() == loop_now and project.load_song(root)["tracks"]["loop"]["gain_db"] == -6
+    project.undo(root)
+    assert (root / "stems/loop.wav").read_bytes() == silent
+    project.redo(root)
+    assert (root / "stems/loop.wav").read_bytes() == loop_now
+    # Locks and bad input fail before anything is written.
+    project.lock_track(root, "keys")
+    guarded = _session(root)
+    for args, error in (((group["ref"], ["keys"]), PermissionError), ((bass_a["ref"], ["keys"]), ValueError),
+                        (("zzzz", ["bass"]), ValueError), ((bass_a["ref"], []), ValueError)):
+        try:
+            versions.restore_scope(root, *args)
+        except error:
+            continue
+        raise AssertionError(f"restore accepted {args}")
+    now = _session(root)
+    assert now == guarded, ([k for k in set(now[0]) | set(guarded[0]) if now[0].get(k) != guarded[0].get(k)], [a == b for a, b in zip(now, guarded)])
+    for bad in (lambda: versions.save_tracks(root, ["nope"], "x"), lambda: versions.save_tracks(root, ["bass"], ""),
+                lambda: versions.prepare_pane(root, bass_a["ref"], ["keys"]), lambda: versions.prepare_pane(root, "current", None, "side")):
+        try:
+            bad()
+        except ValueError:
+            continue
+        raise AssertionError("invalid scope accepted")
+    # A locked track snapshots with its lock and restores verified.
+    locked = versions.save_tracks(root, ["keys"], "Locked keys")
+    assert json.loads(project._git(root, "show", f"{locked['commit']}:{versions.TRACK_SONG}").stdout)["tracks"]["keys"]["locked"]
+    state = versions.comparison_state(root, {"action": "assign", "slot": "B", "ref": bass_b["ref"], "context": "mix"})
+    state = versions.comparison_state(root, {"action": "pin", "ref": group["ref"]})
+    assert state["panes"]["B"] == {"ref": bass_b["ref"], "tracks": None, "context": "mix"} and group["ref"] in state["pins"]
+    assert _session(root)[0] == guarded[0]
+
+
+def tempo(root):
+    """Heard together in bar-and-beat mode, a column at another tempo is a pitch-kept copy; the song never changes."""
+    project.init_song(root, bars=2)
+    rate = 48000
+    tone = 0.4 * np.sin(2 * np.pi * 440 * np.arange(4 * rate) / rate)
+    click = int(0.006 * rate)
+    for k in range(8):
+        tone[k * rate // 2: k * rate // 2 + click] += 0.3 * np.hanning(click) * np.sin(2 * np.pi * 4000 * np.arange(click) / rate)
+    sf.write(root / "stems/tone.wav", np.stack([tone, 0.5 * tone], axis=1), rate, subtype="FLOAT")
+    project.add_track(root, "tone", "stem", "stems/tone.wav")
+    versions.save(root, "Tone")
+    clean = _session(root)
+    entry = versions.bridge_prepare(root, {"ref": "current"})
+    slower = versions.bridge_prepare(root, {"ref": "current", "bpm": 96})
+    assert slower["bpm"] == 96 and slower["sourceBpm"] == entry["bpm"] == 120 and slower["audio"] != entry["audio"]
+    assert abs(slower["seconds"] - entry["seconds"] * 120 / 96) < 1e-3, (slower["seconds"], entry["seconds"])
+    assert versions.bridge_prepare(root, {"ref": "current", "bpm": 96})["audio"] == slower["audio"], "the copy is cached"
+    assert versions.bridge_prepare(root, {"ref": "current", "bpm": 120})["audio"] == entry["audio"]
+
+    def pitch(digest):
+        audio, sr = sf.read(versions.audio_path(root, digest), always_2d=True)
+        body = audio[sr // 2: sr // 2 + sr, 0]
+        spectrum = np.abs(np.fft.rfft(body * np.hanning(len(body))))
+        return np.argmax(spectrum) * sr / len(body), audio
+    before, original = pitch(entry["audio"])
+    after, stretched = pitch(slower["audio"])
+    assert abs(before - 440) < 2 and abs(after - before) < 2, (before, after)
+    balance = [float(np.sqrt(np.mean(a[rate:2 * rate, 1] ** 2) / np.mean(a[rate:2 * rate, 0] ** 2))) for a in (original, stretched)]
+    assert stretched.shape[1] == 2 and abs(balance[1] - balance[0]) < 0.02 and balance[0] < 0.9, balance
+    def beats(audio):
+        sos = signal.butter(4, [3400, 4600], "bandpass", fs=rate, output="sos")
+        level = np.abs(signal.hilbert(signal.sosfiltfilt(sos, audio[:, 0])))
+        return signal.find_peaks(level, height=level.max() * 0.4, distance=rate // 5)[0] / rate
+    heard = beats(stretched)[1:7]
+    grid = beats(original)[1:7] * 120 / 96
+    assert np.abs(heard - grid).max() < 0.001, (heard - grid) * 1000
+    for bad in (0, 1000, "96", True, float("nan")):
+        try:
+            versions.bridge_prepare(root, {"ref": "current", "bpm": bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"bpm {bad!r} accepted")
+    state = versions.comparison_state(root, {"action": "settings", "listen": "together", "muted": ["C", "A"]})
+    assert state["listen"] == "together" and state["muted"] == ["A", "C"]
+    for bad in ({"listen": "all"}, {"muted": ["D"]}, {"muted": "A"}, {"muted": ["A", "A"]}):
+        try:
+            versions.comparison_state(root, {"action": "settings", **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"settings {bad} accepted")
+    assert versions.comparison_state(root)["listen"] == "together"
+    try:
+        versions.comparison_state(root, {"action": "settings", "replay": True})
+    except ValueError as exc:
+        assert "one version at a time" in str(exc), exc
+    else:
+        raise AssertionError("replay accepted while listening together")
+    state = versions.comparison_state(root, {"action": "settings", "listen": "switch", "replay": True, "passage": [4, 5]})
+    assert (state["listen"], state["replay"], state["passage"]) == ("switch", True, [4, 5])
+    state = versions.comparison_state(root, {"action": "settings", "passage": [4.5, 6.25]})
+    assert state["replay"] is True and state["passage"] == [4.5, 6.25]
+    state = versions.comparison_state(root, {"action": "settings", "listen": "together"})
+    assert state["replay"] is False and state["passage"] == [4.5, 6.25], "Together turns replay off and keeps the passage"
+    for bad in ({"replay": "yes"}, {"replay": 1}, {"passage": [5, 4]}, {"passage": [4, 4]}, {"passage": [0.5, 2]},
+                {"passage": [4]}, {"passage": [4, float("nan")]}, {"passage": [True, 3]}, {"passage": "4-5"}):
+        try:
+            versions.comparison_state(root, {"action": "settings", "listen": "switch", **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"settings {bad} accepted")
+    assert versions.comparison_state(root)["passage"] == [4.5, 6.25]
+    assert _session(root) == clean, "tempo matching changed the song"
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp) / "demo")
         missing(Path(tmp) / "missing")
+        bundles(Path(tmp) / "bundles")
+        restore_routing(Path(tmp) / "routing")
+        restore_automated_routing(Path(tmp) / "automated-routing")
+        scoped(Path(tmp) / "scoped")
+        tempo(Path(tmp) / "tempo")
+        tempo_key(Path(tmp) / "tempo-key")
+        engine_change(Path(tmp) / "engine-change")
+        bare_restore(Path(tmp) / "bare-restore")
+        restore_lock_race(Path(tmp) / "lock-race")
     print("PASS versions")
