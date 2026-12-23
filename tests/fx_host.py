@@ -6,6 +6,7 @@ The builtin path needs no plug-in; with a rack installed the real-plug-in checks
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -64,6 +65,7 @@ else:
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_path = Path(tmp)
+    os.environ["PAWMUSIC_TRUSTED_PLUGIN_DIRS"] = json.dumps([tmp])
     fake = tmp_path / "fake.vst3"
     fake.write_bytes(b"not a plug-in")
 
@@ -99,6 +101,7 @@ effect = next((f for f in (perform.D / "Dragonfly").rglob("DragonflyRoomReverb.v
 if effect is None:
     print("no rack: real plug-in checks skipped")
 else:
+    os.environ["PAWMUSIC_TRUSTED_PLUGIN_DIRS"] = json.dumps([str(perform.D)])
     spec = {"stages": [{"vst_path": str(effect)}]}
     assert perform.needs_host(spec)
     real = perform.run_host(spec, x)
@@ -121,6 +124,7 @@ assert float(np.max(np.abs(plain_chain - direct))) < 1e-6
 
 with tempfile.TemporaryDirectory() as tmp:
     fake = Path(tmp) / "fake.vst3"
+    os.environ["PAWMUSIC_TRUSTED_PLUGIN_DIRS"] = json.dumps([tmp])
     fake.write_bytes(b"not a plug-in")
     try:
         daw._resolve_fx_stages([{"vst_path": str(fake)}])

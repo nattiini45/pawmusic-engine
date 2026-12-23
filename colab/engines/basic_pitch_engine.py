@@ -10,6 +10,14 @@ from typing import Any
 
 from .base import EngineAdapter, EngineSpec
 
+
+def _child_flags() -> int:
+    """Worker-side module: the Colab worker ships without Tools/child_process.py, so the
+    Studio child policy (no console window on Windows) is applied here instead."""
+    if os.name == "nt" and os.environ.get("PAWMUSIC_STUDIO_CHILD") == "1":
+        return sp.CREATE_NO_WINDOW
+    return 0
+
 _SUBPROCESS_SCRIPT = """
 import json, sys
 from basic_pitch import ICASSP_2022_MODEL_PATH
@@ -53,6 +61,7 @@ class BasicPitchEngine(EngineAdapter):
                 [py_bin, "-c", "from basic_pitch.inference import Model, predict"],
                 capture_output=True,
                 text=True,
+                creationflags=_child_flags(),
             )
             if cp.returncode != 0:
                 raise RuntimeError(f"basic-pitch import failed (rc={cp.returncode}): {cp.stderr[-800:]}")
@@ -107,6 +116,7 @@ class BasicPitchEngine(EngineAdapter):
                 ],
                 capture_output=True,
                 text=True,
+                creationflags=_child_flags(),
             )
             if cp.returncode != 0:
                 raise RuntimeError(f"basic-pitch subprocess failed (rc={cp.returncode}): {cp.stderr[-800:]}")
