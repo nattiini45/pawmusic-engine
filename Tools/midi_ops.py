@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import bisect
+import io
 import json
+import math
+import os
 import re
-from dataclasses import dataclass, asdict
+import stat
+import sys
+from dataclasses import dataclass, asdict, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -65,6 +71,8 @@ class MidiDocument:
     notes: list[Note]
     controls: list[ControlEvent]
     hanging_notes: int = 0
+    # (beat, tempo in microseconds per beat) for every set_tempo in the source file.
+    tempo_map: list[tuple[float, int]] = field(default_factory=list)
 
 
 def _guard_lock(song_dir: Path | None, track_id: str | None) -> None:
@@ -108,6 +116,7 @@ def _read_events(mid: mido.MidiFile) -> MidiDocument:
     ts = (4, 4)
     notes: list[Note] = []
     controls: list[ControlEvent] = []
+    tempo_events: list[tuple[float, int]] = []
     hanging = 0
 
     for t_idx, track in enumerate(mid.tracks):
@@ -117,8 +126,8 @@ def _read_events(mid: mido.MidiFile) -> MidiDocument:
             tick += msg.time
             beat = tick / tpb
             if msg.is_meta:
-                if msg.type == "set_tempo" and tick == 0:
-                    bpm = round(float(mido.tempo2bpm(msg.tempo)), 4)
+                if msg.type == "set_tempo":
+                    tempo_events.append((beat, int(msg.tempo)))
                 elif msg.type == "time_signature" and tick == 0:
                     ts = (int(msg.numerator), int(msg.denominator))
                 continue
@@ -186,6 +195,12 @@ def _read_events(mid: mido.MidiFile) -> MidiDocument:
 
     notes.sort(key=lambda n: (n.start_beat, n.channel, n.pitch))
     controls.sort(key=lambda c: (c.beat, c.channel))
+    tempo_map: list[tuple[float, int]] = []
+    for beat, tempo in sorted(tempo_events, key=lambda item: item[0]):
+        if beat == 0:
+            bpm = round(float(mido.tempo2bpm(tempo)), 4)
+        if not tempo_map or tempo_map[-1] != (beat, tempo):
+            tempo_map.append((beat, tempo))
     return MidiDocument(
         ticks_per_beat=tpb,
         bpm=bpm,
@@ -193,7 +208,110 @@ def _read_events(mid: mido.MidiFile) -> MidiDocument:
         notes=notes,
         controls=controls,
         hanging_notes=hanging,
+        tempo_map=tempo_map,
     )
+
+
+def _checked_tempo(tempo: int) -> int:
+    """MIDI stores tempo in microseconds per beat; 0 or more than 24 bits cannot be read back."""
+    value = int(tempo)
+    if not 1 <= value <= 16777215:
+        raise ValueError(f"tempo must be in 1..16777215 microseconds per beat, got {value}")
+    return value
+
+
+def _tempo_from_bpm(bpm: float) -> int:
+    if not bpm > 0:
+        raise ValueError(f"bpm must be a positive number, got {bpm}")
+    return _checked_tempo(mido.bpm2tempo(bpm))
+
+
+_REPLACE_MESSAGE = {
+    "open": "the file is open in another program. Close it and try again; "
+            "the previous file was left untouched.",
+    "read-only": "the file is read-only. Clear the read-only attribute and try again; "
+                 "the previous file was left untouched.",
+    "permission": "you do not have permission to write this file. Check the file permissions "
+                  "and try again; the previous file was left untouched.",
+    "directory": "the target is a directory, not a file. Choose a file path; nothing was changed.",
+    "unknown": "the file could not be replaced; the previous file was left untouched.",
+}
+
+
+def _windows_access(target: Path) -> str | None:
+    """Ask Windows whether writing is blocked by another handle or by rights.
+
+    os.access on Windows reads the file attributes and ignores the DACL, so a deny ACE
+    looks exactly like an open handle. Opening the target for writing tells the two apart:
+    ERROR_SHARING_VIOLATION means another program holds it, ERROR_ACCESS_DENIED means the
+    rights are missing. Returns None when the question cannot be answered.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.CreateFileW(
+            str(target), 0x40000000,  # GENERIC_WRITE
+            0x00000001 | 0x00000002 | 0x00000004,
+            None, 3, 0x02000000, None,
+        )
+    except (ImportError, OSError, AttributeError, ValueError):
+        return None
+    if handle in (None, 0, -1, 0xFFFFFFFFFFFFFFFF):
+        code = ctypes.get_last_error()
+        if code == 32:  # ERROR_SHARING_VIOLATION
+            return "open"
+        if code == 5:  # ERROR_ACCESS_DENIED
+            return "permission"
+        return None
+    kernel32.CloseHandle(handle)
+    return "open"
+
+
+def _replace_blocker(target: Path) -> str:
+    """Why target could not be written: directory, read-only, permission, open or unknown."""
+    try:
+        info = os.stat(target)
+    except OSError:
+        return "unknown"
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_READONLY", 0):
+        return "read-only"
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    if not info.st_mode & write_bits:
+        return "read-only"
+    if not os.access(target, os.W_OK):
+        return "permission"
+    return _windows_access(target) or "open"
+
+
+def refuse_unwritable(target: Path, existing: os.stat_result) -> None:
+    """Swapping a new file in gets around the permissions that writing in place respects, so ask first."""
+    if stat.S_ISDIR(existing.st_mode):
+        raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['directory']}")
+    readonly_attribute = getattr(existing, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_READONLY", 0
+    )
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    if readonly_attribute or not existing.st_mode & write_bits:
+        raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['read-only']}")
+    try:
+        os.close(os.open(target, os.O_WRONLY))
+    except PermissionError:
+        # Windows says the same of a file another program holds, which the write itself reports.
+        if _windows_access(target) == "open":
+            return
+        raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['permission']}") from None
 
 
 def write_midi(doc: MidiDocument, out_path: Path) -> Path:
@@ -209,9 +327,21 @@ def write_midi(doc: MidiDocument, out_path: Path) -> Path:
         mid.tracks.append(tr)
         raw_events: list[tuple[int, int, mido.Message]] = []
         if idx == 0:
-            raw_events.append(
-                (0, 0, mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(doc.bpm), time=0))
-            )
+            # A song with tempo changes must keep them, otherwise every rewrite
+            # silently retimes it.
+            if doc.tempo_map:
+                for beat, tempo in doc.tempo_map:
+                    raw_events.append(
+                        (
+                            max(0, int(round(beat * tpb))),
+                            0,
+                            mido.MetaMessage("set_tempo", tempo=_checked_tempo(tempo), time=0),
+                        )
+                    )
+            else:
+                raw_events.append(
+                    (0, 0, mido.MetaMessage("set_tempo", tempo=_tempo_from_bpm(doc.bpm), time=0))
+                )
             raw_events.append(
                 (
                     0,
@@ -274,8 +404,123 @@ def write_midi(doc: MidiDocument, out_path: Path) -> Path:
         tr.append(mido.MetaMessage("end_of_track", time=0))
 
     guard_output(out_path)
-    mid.save(str(out_path))
+    _save_midi(out_path, mid)
     return out_path
+
+
+def _save_midi(out_path: Path, mid: mido.MidiFile) -> None:
+    """Encode the whole file first, so a song that cannot be encoded leaves the old one as it was."""
+
+    def encode() -> bytes:
+        encoded = io.BytesIO()
+        mid.save(file=encoded)
+        return encoded.getvalue()
+
+    _save_file(out_path, encode)
+
+
+def _save_file(out_path: Path, encode) -> None:
+    """Write a MIDI or JSON file from the bytes encode() returns.
+
+    An existing file is written where it is, as the public engine does, so it keeps who may use it; an
+    interrupted write can cut it short. It is opened before encoding, without cutting it off, and
+    written through that handle, so another file put under the name meanwhile is left as it is. A name
+    with no file behind it is only ever created.
+    """
+
+    def cannot_replace() -> PermissionError:
+        return PermissionError(f"Cannot replace {out_path}: {_REPLACE_MESSAGE[_replace_blocker(out_path)]}")
+
+    try:
+        fd = os.open(out_path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        # Through a link that leads nowhere yet, the file it names is the one created.
+        link = out_path.is_symlink()
+        target = Path(os.path.realpath(out_path)) if link else out_path
+        data = encode()
+        if link and Path(os.path.realpath(out_path)) != target:
+            raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
+        with target.open("xb") as out:
+            if link and not os.path.samestat(os.stat(out_path), os.fstat(out.fileno())):
+                raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
+            out.write(data)
+        return
+    except (PermissionError, IsADirectoryError) as exc:
+        raise cannot_replace() from exc
+    try:
+        with os.fdopen(fd, "wb") as out:
+            data = encode()
+            opened = os.fstat(out.fileno())
+            if stat.S_ISREG(opened.st_mode):
+                if not os.path.samestat(os.stat(out_path), opened):
+                    raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
+                out.truncate()
+            out.write(data)
+    except PermissionError as exc:
+        raise cannot_replace() from exc
+
+
+# Work bounds for the meter map: the events scanned here, and the bars built from them
+# (see _MAX_BAR_GRID). They bound the work of a read, not the number of distinct segments.
+_MAX_METER_EVENTS = 50_000
+
+
+def _meter_changes(mid: mido.MidiFile) -> list[tuple[float, float]]:
+    """Every time signature in the file as (beat, beats per bar), earliest first.
+
+    Bounded while it is read, because the scan is the cost that stalls a read long before
+    any bar grid is built. Legitimate music stays far below the limit: a meter event on
+    every bar of a 50,000-bar piece is roughly 55 hours of 4/4 at 60 bpm.
+    """
+    tpb = mid.ticks_per_beat or 480
+    seen: dict[float, float] = {}
+    events = 0
+    for track in mid.tracks:
+        tick = 0
+        for msg in track:
+            tick += msg.time
+            if msg.type == "time_signature":
+                events += 1
+                if events > _MAX_METER_EVENTS:
+                    raise ValueError(
+                        f"Meter map of more than {_MAX_METER_EVENTS} time signature events is above "
+                        "the supported limit; check the time signature events in this file"
+                    )
+                seen[tick / tpb] = beats_per_bar((int(msg.numerator), int(msg.denominator)))
+    return sorted(seen.items())
+
+
+_MAX_BAR_GRID = 100_000
+
+
+def _bar_starts(meters: list[tuple[float, float]], end_beat: float) -> list[float]:
+    """Bar start beats for a file whose meter changes part way through."""
+    # Count first and build second: a crafted meter (1/2**24) would otherwise
+    # materialise millions of entries and stall every read of the file.
+    counts: list[int] = []
+    for i, (beat, bpb) in enumerate(meters):
+        stop = meters[i + 1][0] if i + 1 < len(meters) else end_beat
+        if bpb <= 0 or stop <= beat:
+            counts.append(0)
+            continue
+        span = (stop - beat) / bpb
+        if not math.isfinite(span) or span > _MAX_BAR_GRID:
+            counts.append(_MAX_BAR_GRID + 1)
+            continue
+        counts.append(math.ceil(span - 1e-9))
+    total = sum(counts)
+    if total > _MAX_BAR_GRID:
+        raise ValueError(
+            f"Bar grid of {total} bars is above the supported limit of {_MAX_BAR_GRID}; "
+            "check the time signature events in this file"
+        )
+    starts: list[float] = []
+    for i, (beat, bpb) in enumerate(meters):
+        cur = beat
+        for _ in range(counts[i]):
+            starts.append(cur)
+            cur += bpb
+    return starts
 
 
 def inspect_midi(path: Path, bpm_override: float | None = None) -> dict[str, Any]:
@@ -287,7 +532,18 @@ def inspect_midi(path: Path, bpm_override: float | None = None) -> dict[str, Any
     # End-of-track deltas can extend past the last note release.
     end_tick = max((sum(msg.time for msg in track) for track in mid.tracks), default=0)
     end_beat = max(end_beat, end_tick / doc.ticks_per_beat)
-    total_bars = end_beat / bpb if bpb else 0.0
+    meters = _meter_changes(mid)
+    if meters and meters[0][0] > 0:
+        meters.insert(0, (0.0, 4.0))
+    # A bar length written again changes nothing, and must not restart the bar.
+    meters = [meter for i, meter in enumerate(meters) if not i or meter[1] != meters[i - 1][1]]
+    bar_starts = _bar_starts(meters, end_beat) if len({size for _beat, size in meters}) > 1 else []
+    if bar_starts:
+        # The last bar counts only as far as the file reaches, in the meter it started in.
+        size = meters[bisect.bisect_right(meters, (bar_starts[-1], math.inf)) - 1][1]
+        total_bars = len(bar_starts) - 1 + min(1.0, (end_beat - bar_starts[-1]) / size)
+    else:
+        total_bars = end_beat / bpb if bpb else 0.0
     if bpm_override or mid.type == 2 or doc.hanging_notes:
         seconds = end_beat * (60.0 / bpm) if bpm > 0 else 0.0
     else:
@@ -298,7 +554,10 @@ def inspect_midi(path: Path, bpm_override: float | None = None) -> dict[str, Any
     per_bar: dict[int, int] = {}
     for n in doc.notes:
         pc_hist[NOTE_NAMES[n.pitch % 12]] += 1
-        bar = int(n.start_beat // bpb) if bpb else 0
+        if bar_starts:
+            bar = max(0, bisect.bisect_right(bar_starts, n.start_beat) - 1)
+        else:
+            bar = int(n.start_beat // bpb) if bpb else 0
         per_bar[bar] = per_bar.get(bar, 0) + 1
 
     events: list[tuple[float, int]] = []
@@ -338,56 +597,126 @@ def inspect_midi(path: Path, bpm_override: float | None = None) -> dict[str, Any
     }
 
 
+# The file header counts tracks in 16 bits, and one of them is the meta track.
+MAX_TRACK = 65534
+
+
+def _checked(name: str, value: Any, low: int, high: int) -> int:
+    """Return an int inside the range, or raise ValueError naming the field."""
+    try:
+        ivalue = int(value)
+        if isinstance(value, bool) or (isinstance(value, float) and value != ivalue):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be an integer, got {value!r}") from None
+    if not low <= ivalue <= high:
+        raise ValueError(f"{name} must be in {low}..{high}, got {ivalue}")
+    return ivalue
+
+
 def from_json(payload: dict[str, Any], out_path: Path, bpm: float | None = None, tpb: int = 960) -> Path:
-    tpb = int(payload.get("ticks_per_beat", tpb))
-    use_bpm = float(bpm or payload.get("bpm", 120.0))
-    ts = tuple(payload.get("time_signature", [4, 4]))
+    # Validate here rather than clamping on write: the JSON entry point is what the
+    # Studio and the remote worker use, and silently rewriting their data is worse
+    # than an error that names the field.
+    tpb = _checked("ticks_per_beat", payload.get("ticks_per_beat", tpb), 1, 32767)
+    try:
+        use_bpm = float(bpm or payload.get("bpm", 120.0))
+    except (TypeError, ValueError):
+        raise ValueError("bpm must be a number") from None
+    if not 0 < use_bpm < float("inf"):
+        raise ValueError(f"bpm must be a positive number, got {use_bpm}")
+    raw_ts = payload.get("time_signature", [4, 4])
+    try:
+        num = _checked("time_signature numerator", raw_ts[0], 1, 255)
+        den = _checked("time_signature denominator", raw_ts[1], 1, 1 << 255)  # a MIDI file stores the exponent
+    except (IndexError, KeyError, TypeError):
+        raise ValueError(f"time_signature must be [numerator, denominator], got {raw_ts!r}") from None
+    if den & (den - 1):
+        raise ValueError(f"time_signature denominator must be a power of two, got {den}")
+    ts = (num, den)
     unit = payload.get("unit", "beats")
-    scale = (use_bpm / 60.0) if unit == "seconds" else 1.0
+    changes: list[tuple[float, float]] = []
+    for entry in [] if bpm else payload.get("tempo_map") or []:
+        if isinstance(entry, dict):
+            at, entry_bpm = entry.get("beat", 0.0), entry.get("bpm")
+        elif isinstance(entry, (list, tuple)) and entry:
+            at, entry_bpm = entry[0], (entry[1] if len(entry) > 1 else None)
+        else:
+            raise ValueError(f"tempo_map entries must be [position, bpm], got {entry!r}")
+        if entry_bpm is None:
+            raise ValueError(f"tempo_map entry has no bpm: {entry!r}")
+        at = float(at)
+        if not 0 <= at < float("inf"):
+            raise ValueError(f"tempo_map positions must be zero or later, got {at!r}")
+        if not 0 < float(entry_bpm) < float("inf"):
+            raise ValueError(f"tempo_map bpm must be a positive number, got {entry_bpm!r}")
+        changes.append((at, float(entry_bpm)))
+    changes.sort(key=lambda item: item[0])  # of two changes on one tick, the later one wins
+
+    # Positions given in seconds become beats at the tempo in force over each stretch.
+    marks = [(0.0, 0.0, use_bpm)]
+    if unit == "seconds":
+        for at, tempo in changes:
+            since, beat, rate = marks[-1]
+            marks.append((at, beat + (at - since) * rate / 60.0, tempo))
+
+    def to_beat(value: float) -> float:
+        if unit != "seconds":
+            return value
+        since, beat, rate = marks[max(0, bisect.bisect_right(marks, value, key=lambda mark: mark[0]) - 1)]
+        return beat + (value - since) * rate / 60.0
 
     notes: list[Note] = []
-    for row in payload.get("notes", []):
+    for i, row in enumerate(payload.get("notes", [])):
         if isinstance(row, dict):
-            s = float(row.get("beat", row.get("start", row.get("start_beat", 0.0)))) * scale
-            d = float(row.get("dur", row.get("duration", row.get("dur_beat", 0.5)))) * scale
-            p = int(row.get("pitch", row.get("note", 60)))
-            v = int(row.get("vel", row.get("velocity", 90)))
-            ch = int(row.get("ch", row.get("channel", 0)))
-            tr = int(row.get("track", 0))
+            start = float(row.get("beat", row.get("start", row.get("start_beat", 0.0))))
+            s = to_beat(start)
+            d = to_beat(start + float(row.get("dur", row.get("duration", row.get("dur_beat", 0.5))))) - s
+            p = _checked(f"notes[{i}].pitch", row.get("pitch", row.get("note", 60)), 0, 127)
+            v = _checked(f"notes[{i}].velocity", row.get("vel", row.get("velocity", 90)), 1, 127)
+            ch = _checked(f"notes[{i}].channel", row.get("ch", row.get("channel", 0)), 0, 15)
+            tr = _checked(f"notes[{i}].track", row.get("track", 0), 0, MAX_TRACK)
         else:
-            s, p, d, v = float(row[0]) * scale, int(row[1]), float(row[2]) * scale, int(row[3])
-            ch = int(row[4]) if len(row) > 4 else 0
-            tr = int(row[5]) if len(row) > 5 else 0
+            s = to_beat(float(row[0]))
+            d = to_beat(float(row[0]) + float(row[2])) - s
+            p = _checked(f"notes[{i}].pitch", row[1], 0, 127)
+            v = _checked(f"notes[{i}].velocity", row[3], 1, 127)
+            ch = _checked(f"notes[{i}].channel", row[4], 0, 15) if len(row) > 4 else 0
+            tr = _checked(f"notes[{i}].track", row[5], 0, MAX_TRACK) if len(row) > 5 else 0
         notes.append(Note(start_beat=s, dur_beat=max(1.0 / tpb, d), pitch=p, velocity=v, channel=ch, track=tr))
 
+    tempo_map = [(to_beat(at), int(mido.bpm2tempo(tempo))) for at, tempo in changes]
+    if tempo_map and all(beat > 0 for beat, _ in tempo_map):
+        tempo_map.insert(0, (0.0, _tempo_from_bpm(use_bpm)))
+
     controls: list[ControlEvent] = []
-    for c in payload.get("cc", []):
+    for i, c in enumerate(payload.get("cc", [])):
         controls.append(
             ControlEvent(
-                beat=float(c.get("beat", 0.0)) * scale,
+                beat=to_beat(float(c.get("beat", 0.0))),
                 kind="control_change",
-                channel=int(c.get("ch", c.get("channel", 0))),
-                track=int(c.get("track", 0)),
-                control=int(c["control"]),
-                value=int(c["value"]),
+                channel=_checked(f"cc[{i}].channel", c.get("ch", c.get("channel", 0)), 0, 15),
+                track=_checked(f"cc[{i}].track", c.get("track", 0), 0, MAX_TRACK),
+                control=_checked(f"cc[{i}].control", c.get("control"), 0, 127),
+                value=_checked(f"cc[{i}].value", c.get("value"), 0, 127),
             )
         )
-    for pc in payload.get("programs", []):
+    for i, pc in enumerate(payload.get("programs", [])):
         controls.append(ControlEvent(
-            beat=float(pc.get("beat", 0)) * scale,
+            beat=to_beat(float(pc.get("beat", 0))),
             kind="program_change",
-            channel=int(pc.get("ch", pc.get("channel", 0))),
-            track=int(pc.get("track", 0)),
-            program=int(pc["program"]),
+            channel=_checked(f"programs[{i}].channel", pc.get("ch", pc.get("channel", 0)), 0, 15),
+            track=_checked(f"programs[{i}].track", pc.get("track", 0), 0, MAX_TRACK),
+            program=_checked(f"programs[{i}].program", pc.get("program"), 0, 127),
         ))
-    for w in payload.get("wheel", []):
+    for i, w in enumerate(payload.get("wheel", [])):
         controls.append(
             ControlEvent(
-                beat=float(w.get("beat", 0.0)) * scale,
+                beat=to_beat(float(w.get("beat", 0.0))),
                 kind="pitchwheel",
-                channel=int(w.get("ch", w.get("channel", 0))),
-                track=int(w.get("track", 0)),
-                pitch=int(w["pitch"]),
+                channel=_checked(f"wheel[{i}].channel", w.get("ch", w.get("channel", 0)), 0, 15),
+                track=_checked(f"wheel[{i}].track", w.get("track", 0), 0, MAX_TRACK),
+                pitch=_checked(f"wheel[{i}].pitch", w.get("pitch"), -8192, 8191),
             )
         )
 
@@ -397,6 +726,7 @@ def from_json(payload: dict[str, Any], out_path: Path, bpm: float | None = None,
         time_signature=(int(ts[0]), int(ts[1])),
         notes=notes,
         controls=controls,
+        tempo_map=tempo_map,
     )
     return write_midi(doc, out_path)
 
@@ -408,6 +738,7 @@ def to_json_dict(path: Path) -> dict[str, Any]:
         "bpm": doc.bpm,
         "time_signature": list(doc.time_signature),
         "unit": "beats",
+        "tempo_map": [[beat, float(mido.tempo2bpm(tempo))] for beat, tempo in doc.tempo_map],
         "notes": [asdict(n) for n in doc.notes],
         "cc": [
             {"beat": c.beat, "ch": c.channel, "track": c.track, "control": c.control, "value": c.value}
@@ -464,11 +795,165 @@ def transpose_midi(
                 msg.note = active[key].pop(0)
     guard_output(out_path)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    mid.save(str(out_path))
+    _save_midi(Path(out_path), mid)
     return out_path
 
 
-def _slice_doc(doc: MidiDocument, from_bar: float, to_bar: float, bpb: float) -> MidiDocument:
+def _clip_tempo_map(
+    tempo_map: list[tuple[float, int]], s_b: float, e_b: float, initial_bpm: float
+) -> list[tuple[float, int]]:
+    """Keep the tempo in force at the start of a slice plus every change inside it."""
+    if not tempo_map:
+        return []
+    out: list[tuple[float, int]] = []
+    carried = (0.0, _tempo_from_bpm(initial_bpm))
+    for beat, tempo in sorted(tempo_map, key=lambda item: item[0]):
+        if beat < s_b:
+            carried = (0.0, tempo)
+        elif beat < e_b:
+            out.append((beat - s_b, tempo))
+    if not out or out[0][0] > 0.0:
+        out.insert(0, carried)
+    return out
+
+
+def _copy_control(c: ControlEvent, beat: float) -> ControlEvent:
+    return ControlEvent(
+        beat=beat,
+        kind=c.kind,
+        channel=c.channel,
+        track=c.track,
+        control=c.control,
+        value=c.value,
+        pitch=c.pitch,
+        program=c.program,
+    )
+
+
+def _is_bank_select(c: ControlEvent, channel: int) -> bool:
+    return c.kind == "control_change" and c.control in (0, 32) and c.channel == channel
+
+
+def _order_bank_selects(
+    controls: list[ControlEvent], latched: dict[int, list[ControlEvent]]
+) -> list[ControlEvent]:
+    """A program takes the bank selected before it: send that bank first and a later, pending one after."""
+    for channel, bank in latched.items():
+        program = next(c for c in controls if c.kind == "program_change" and c.channel == channel)
+        group = [c for c in controls if c is program or _is_bank_select(c, channel)]
+        wanted = [*bank, program, *(c for c in group if c is not program and c not in bank)]
+        if wanted != group:
+            at = controls.index(group[0])
+            rest = [c for c in controls if not any(c is member for member in group)]
+            controls = rest[:at] + wanted + rest[at:]
+    return controls
+
+
+def _on_first_track(carried: list[ControlEvent], inside: list[ControlEvent], notes: list[Note]) -> list[ControlEvent]:
+    """Carried state shares one tick, where only one track keeps its order: the channel's first track.
+
+    That track also plays before the channel's later ones, so a change at the cut still wins.
+    """
+    first: dict[int, int] = {}
+    for event in (*carried, *inside, *notes):
+        first[event.channel] = min(event.track, first.get(event.channel, event.track))
+    return [replace(c, track=first[c.channel]) for c in carried]
+
+
+_SELECTORS = {101: ("rpn", 0), 100: ("rpn", 1), 99: ("nrpn", 0), 98: ("nrpn", 1)}
+_DATA_ENTRY = (6, 38)
+_DATA_STEPS = (96, 97)
+# Messages that do something once rather than set a state. A slice never sends one again.
+_MOMENTARY = (*_DATA_ENTRY, *_DATA_STEPS, 120, 123)
+
+
+class _Parameters:
+    """One channel's RPN and NRPN settings. Their meaning depends on the order of the messages."""
+
+    def __init__(self) -> None:
+        self.selected: dict[str, list[ControlEvent | None]] = {"rpn": [None, None], "nrpn": [None, None]}
+        self.active: str | None = None
+        # For each parameter: its selectors, its data messages and whether one of them is a step.
+        self.values: dict[tuple, tuple[list[ControlEvent], list[ControlEvent], bool]] = {}
+
+    def take(self, c: ControlEvent) -> bool:
+        """Follow one control change. True when it is accounted for here."""
+        if c.control in _SELECTORS:
+            self.active, half = _SELECTORS[c.control]
+            self.selected[self.active][half] = c
+            return True
+        if c.control == 121:  # Reset All Controllers selects no parameter
+            for control, (kind, half) in _SELECTORS.items():
+                self.selected[kind][half] = replace(c, control=control, value=127)
+        if c.control not in _DATA_ENTRY + _DATA_STEPS or not self.active:
+            return False
+        halves = self.selected[self.active]
+        number = tuple(127 if half is None else half.value for half in halves)
+        if number != (127, 127):
+            key = (self.active, *number)
+            _selectors, data, stepped = self.values.pop(key, ([], [], False))
+            if c.control in _DATA_ENTRY and not stepped:
+                data = [e for e in data if e.control != c.control]
+            data.append(c)
+            self.values[key] = ([half for half in halves if half], data, stepped or c.control in _DATA_STEPS)
+        return True
+
+    def selector_bytes(self) -> list[int]:
+        return [127 if half is None else half.value for halves in self.selected.values() for half in halves]
+
+    def step_only(self, stepped: set) -> dict[tuple, None]:
+        """Stepped parameters with no coarse value (CC 6) here, so what they hold is unknown."""
+        return {key: None for key, (_, data, _) in self.values.items()
+                if key in stepped and all(e.control != _DATA_ENTRY[0] for e in data)}
+
+    def restore(self, stepped: set = frozenset(), before: list = ()) -> list[ControlEvent]:
+        """Set the parameters again, without ``step_only`` ones, and select as the source does unless it has one.
+
+        ``before`` is what the receiver gets ahead of these messages.
+        """
+        left = self.step_only(stepped)
+        now = _Parameters()  # the receiver as these messages reach it
+        for c in before:
+            now.take(c)
+        out: list[ControlEvent] = []
+        for key, (selectors, data, _) in self.values.items():
+            if key in left:
+                continue
+            for c in [*selectors, *data]:
+                now.take(c)
+                out.append(c)
+        number = self.active and tuple(127 if half is None else half.value for half in self.selected[self.active])
+        if number and (self.active, *number) in left:
+            # What it holds is unknown, so leave nothing selected, as before the slice carried anything.
+            out += [replace(have, value=127) for halves in now.selected.values() for have in halves
+                    if have and have.value != 127]
+        elif now.selector_bytes() != self.selector_bytes() or self.active not in (None, now.active):
+            for kind in sorted(self.selected, key=lambda kind: kind == self.active):  # the active pair last
+                for want, have in zip(self.selected[kind], now.selected[kind]):
+                    if want and (kind == self.active or want.value != (127 if have is None else have.value)):
+                        out.append(want)
+        return [_copy_control(e, 0.0) for e in out]
+
+
+def _stepped(controls: list[ControlEvent]) -> dict[int, set[tuple]]:
+    """The parameters of each channel that the file steps (CC 96/97) anywhere."""
+    followed: dict[int, _Parameters] = {}
+    for c in sorted(controls, key=lambda item: item.beat):
+        if c.kind == "control_change":
+            followed.setdefault(c.channel, _Parameters()).take(c)
+    return {number: {key for key, (_, _, stepped) in channel.values.items() if stepped}
+            for number, channel in followed.items()}
+
+
+def _warn_left(left: set[tuple]) -> None:
+    for channel, kind, msb, lsb in sorted(left, key=str):
+        print(f"Warning: channel {channel}: {kind.upper()} {msb},{lsb} is stepped (CC 96/97) with "
+              "no coarse value (CC 6), so it may start at a different value in the slice", file=sys.stderr)
+
+
+def _slice_doc(
+    doc: MidiDocument, from_bar: float, to_bar: float, bpb: float, left: set[tuple], carry: bool = True,
+) -> MidiDocument:
     s_b = from_bar * bpb
     e_b = to_bar * bpb
     if e_b <= s_b:
@@ -482,22 +967,41 @@ def _slice_doc(doc: MidiDocument, from_bar: float, to_bar: float, bpb: float) ->
         ne = min(e_b, n_end) - s_b
         if ne > ns:
             notes.append(Note(ns, ne - ns, n.pitch, n.velocity, n.channel, n.track))
-    controls: list[ControlEvent] = []
-    for c in doc.controls:
-        if s_b <= c.beat < e_b:
-            controls.append(
-                ControlEvent(
-                    beat=c.beat - s_b,
-                    kind=c.kind,
-                    channel=c.channel,
-                    track=c.track,
-                    control=c.control,
-                    value=c.value,
-                    pitch=c.pitch,
-                    program=c.program,
-                )
-            )
-    return MidiDocument(doc.ticks_per_beat, doc.bpm, doc.time_signature, notes, controls)
+    # Channel state that is already in force when the slice starts has to travel with
+    # it, otherwise a sliced region plays on whatever patch the host defaults to.
+    carried: dict[tuple[str, int, int, int | None], ControlEvent] = {}
+    latched: dict[int, list[ControlEvent]] = {}
+    inside: list[ControlEvent] = []
+    parameters: dict[int, _Parameters] = {}
+    for c in sorted(doc.controls, key=lambda item: item.beat):
+        if c.beat < s_b:
+            if not carry:
+                continue
+            if c.kind == "control_change" and (
+                parameters.setdefault(c.channel, _Parameters()).take(c) or c.control in _MOMENTARY
+            ):
+                continue
+            key = (c.kind, c.channel, c.control)
+            carried.pop(key, None)
+            carried[key] = _copy_control(c, 0.0)
+            if c.kind == "program_change":
+                latched[c.channel] = [e for e in carried.values() if _is_bank_select(e, c.channel)]
+        elif c.beat < e_b:
+            inside.append(_copy_control(c, c.beat - s_b))
+    state = _order_bank_selects(list(carried.values()), latched)
+    stepped = _stepped(doc.controls)
+    for number, channel in parameters.items():
+        state += channel.restore(stepped.get(number, set()), [c for c in state if c.channel == number])
+        left.update((number, *key) for key in channel.step_only(stepped.get(number, set())))
+    controls = _on_first_track(state, inside, notes) + inside
+    return MidiDocument(
+        doc.ticks_per_beat,
+        doc.bpm,
+        doc.time_signature,
+        notes,
+        controls,
+        tempo_map=_clip_tempo_map(doc.tempo_map, s_b, e_b, doc.bpm),
+    )
 
 
 def slice_midi(
@@ -511,7 +1015,10 @@ def slice_midi(
     if time_sig:
         doc.time_signature = time_sig
     bpb = beats_per_bar(doc.time_signature)
-    return write_midi(_slice_doc(doc, from_bar, to_bar, bpb), out_path)
+    left: set[tuple] = set()
+    path = write_midi(_slice_doc(doc, from_bar, to_bar, bpb, left), out_path)
+    _warn_left(left)
+    return path
 
 
 def rearrange_midi(
@@ -527,30 +1034,30 @@ def rearrange_midi(
     bpb = beats_per_bar(doc.time_signature)
     out_notes: list[Note] = []
     out_controls: list[ControlEvent] = []
+    out_tempo: list[tuple[float, int]] = []
     cursor_beat = 0.0
     for name in order:
         if name not in sections:
             raise KeyError(f"Unknown section '{name}'; available: {sorted(sections)}")
         a, b = sections[name]
-        part = _slice_doc(doc, a, b, bpb)
+        # Only a single slice brings settings along; a section here is copied with its own messages.
+        part = _slice_doc(doc, a, b, bpb, set(), carry=False)
         for n in part.notes:
             out_notes.append(Note(cursor_beat + n.start_beat, n.dur_beat, n.pitch, n.velocity, n.channel, n.track))
         for c in part.controls:
-            out_controls.append(
-                ControlEvent(
-                    beat=cursor_beat + c.beat,
-                    kind=c.kind,
-                    channel=c.channel,
-                    track=c.track,
-                    control=c.control,
-                    value=c.value,
-                    pitch=c.pitch,
-                    program=c.program,
-                )
-            )
+            out_controls.append(_copy_control(c, cursor_beat + c.beat))
+        for beat, tempo in part.tempo_map:
+            out_tempo.append((cursor_beat + beat, tempo))
         cursor_beat += (b - a) * bpb
     return write_midi(
-        MidiDocument(doc.ticks_per_beat, doc.bpm, doc.time_signature, out_notes, out_controls),
+        MidiDocument(
+            doc.ticks_per_beat,
+            doc.bpm,
+            doc.time_signature,
+            out_notes,
+            out_controls,
+            tempo_map=out_tempo,
+        ),
         out_path,
     )
 
@@ -590,7 +1097,10 @@ def split_midi(in_path: Path, out_dir: Path, mode: str = "pitch", split_pitch: i
         ch_set = {n.channel for n in ns}
         ctrls = [c for c in doc.controls if c.channel in ch_set]
         p = out_dir / f"{name}.mid"
-        write_midi(MidiDocument(doc.ticks_per_beat, doc.bpm, doc.time_signature, ns, ctrls), p)
+        write_midi(
+            MidiDocument(doc.ticks_per_beat, doc.bpm, doc.time_signature, ns, ctrls, tempo_map=doc.tempo_map),
+            p,
+        )
         written.append(p)
     return written
 
@@ -625,6 +1135,7 @@ def merge_midis(in_paths: list[Path], out_path: Path, bpm: float | None = None) 
             base.time_signature,
             merged_notes,
             merged_controls,
+            tempo_map=[] if bpm else base.tempo_map,
         ),
         out_path,
     )
@@ -764,12 +1275,14 @@ _MAJOR_CIRCLE = {0: "C", 7: "G", 2: "D", 9: "A", 4: "E", 11: "B", 6: "F#", 1: "D
 
 
 def _key_signature_accidentals(key_str: str) -> dict[str, int]:
-    cleaned = key_str.strip().split()[0] if key_str.strip() else "C"
-    m = re.match(r"^([A-Ga-g])([#b]?)(.*)$", cleaned)
+    m = re.match(r"^([A-Ga-g])([#b]?)\s*(.*)$", key_str.strip())
     if not m:
         return {}
     tonic = m.group(1).upper() + m.group(2)
-    mode = m.group(3).lower()
+    rest = m.group(3).strip().lower()
+    mode = rest.split()[0] if rest else ""
+    if mode not in _MODE_REL_MAJOR:
+        mode = ""
     if tonic not in _PITCH_CLASSES and tonic not in _KEY_ACCIDENTALS:
         return {}
     tonic_pc = _PITCH_CLASSES[tonic[0]] + (1 if "#" in tonic else (-1 if "b" in tonic else 0))
@@ -796,26 +1309,170 @@ def _parse_abc_duration(spec: str, unit_beats: float) -> float:
     return unit_beats * float(int(spec))
 
 
-def _expand_abc_repeats(body: str) -> str:
-    # Handle simple |: ... :| repeats safely per voice line
-    if ":|" not in body:
-        return body
-    out: list[str] = []
-    idx = 0
-    while idx < len(body):
-        end = body.find(":|", idx)
-        if end == -1:
-            out.append(body[idx:])
-            break
-        start = body.rfind("|:", idx, end)
-        if start == -1:
-            seg = body[idx:end]
-            out.append(seg + " | " + seg)
+_BAR_DELIMS = re.compile(r"\|\||\|:|:\||\|")
+# An ending label: one pass number, or a list of them ("1,2", "1-3").
+_VOLTA_RE = re.compile(r"^\s*(?:\[\s*)?(\d+(?:[,-]\d+)*)")
+# Each ending costs one pass over the whole tune, so the count has to be bounded or a
+# 19-character body can pin the Studio helper for hours.
+_MAX_ABC_ENDINGS = 8
+# Total expansion work, not just the pass count: eight passes over a maximum-size body
+# is 1.6 million characters of parsing inside the single-threaded Studio helper.
+_MAX_ABC_EXPANDED = 400_000
+
+
+# An ending label may stand without a bar line before it.
+_LOOSE_VOLTA_RE = re.compile(r"\[(?=\d)")
+
+
+def _split_abc_bars(body: str) -> list[tuple[str, str]]:
+    """Split a voice body into (bar text, the bar line that precedes it).
+
+    An ending label with no bar line starts a part of its own, preceded by a space:
+    it is not a bar line, so accidentals carry across it.
+    """
+    bars: list[tuple[str, str]] = []
+    delim = ""
+    pos = 0
+
+    def add(text: str, lead: str) -> None:
+        cuts = [m.start() for m in _LOOSE_VOLTA_RE.finditer(text)]
+        if lead:
+            first = len(text) - len(text.lstrip())  # one right after its bar line stays with it
+            cuts = [cut for cut in cuts if cut > first]
+        for index, (start, end) in enumerate(zip([0, *cuts], [*cuts, len(text)])):
+            bars.append((text[start:end], " " if index else lead))
+
+    for m in _BAR_DELIMS.finditer(body):
+        add(body[pos : m.start()], delim)
+        delim = m.group(0)
+        pos = m.end()
+    add(body[pos:], delim)
+    return bars
+
+
+def _ending_passes(label: str) -> frozenset[int]:
+    """The passes an ending label names. A range past the limit keeps only its ends, to be refused."""
+    passes: set[int] = set()
+    for part in label.split(","):
+        numbers = [int(n) for n in part.split("-")]
+        if max(numbers) <= _MAX_ABC_ENDINGS:
+            passes.update(range(min(numbers), max(numbers) + 1))
         else:
-            out.append(body[idx:start])
-            seg = body[start + 2 : end]
-            out.append(seg + " | " + seg)
-        idx = end + 2
+            passes.update(numbers)
+    return frozenset(passes)
+
+
+def _expand_abc_repeats(body: str, endings_apply: bool = True) -> str:
+    """Expand |: ... :| repeats, playing each numbered ending on its own pass.
+
+    No written bar is ever left out: where the ending numbers do not fit their repeats,
+    every bar plays on every pass, as if it carried no number.
+    """
+    parsed: list[tuple[str, str, frozenset[int] | None]] = []
+    endings: list[int] = []
+    for text, delim in _split_abc_bars(body):
+        m = _VOLTA_RE.match(text) if delim else None
+        ending = _ending_passes(m.group(1)) if m else None
+        if m:
+            text = text[m.end() :]
+        if ending is not None:
+            endings.extend(ending)
+        parsed.append((text, delim, ending if endings_apply else None))
+
+    if endings and max(endings) > _MAX_ABC_ENDINGS:
+        raise ValueError(
+            f"ABC ending number {max(endings)} is above the supported limit of {_MAX_ABC_ENDINGS} endings"
+        )
+    has_repeat = ":|" in body
+
+    # upto[j]: the highest ending number from parsed index j through the next closing bar line.
+    # chain[j]: for a ":|N" bar, the last ending of the ":|N" ":|N+1" run it belongs to.
+    upto = [0] * (len(parsed) + 1)
+    chain = [0] * len(parsed)
+    later: tuple[str, frozenset[int] | None, int] = ("", None, 0)
+    # double_after[j]: the "||" that ends the ending at j, if one comes before the next repeat or ending.
+    double_after: list[int | None] = [None] * len(parsed)
+    double: int | None = None
+    for j in range(len(parsed) - 1, -1, -1):
+        _text, delim, own = parsed[j]
+        double_after[j] = double
+        if delim == "||":
+            double = j
+        elif delim in ("|:", ":|") or own is not None:
+            double = None
+        last = max(own, default=0) if own else 0
+        chain[j] = last
+        if delim == ":|" and own and later[0] == ":|" and later[1] and min(later[1]) > last:
+            chain[j] = later[2]
+        upto[j] = chain[j] if delim == ":|" else max(last, upto[j + 1])
+        if delim in ("|:", ":|") or own is not None:
+            later = (delim, own, chain[j])
+
+    def passes_from(start: int) -> int:
+        """The pass count of the repeat section that starts at parsed index start."""
+        if start >= len(parsed):
+            return 2
+        return max(2, max(parsed[start][2] or (0,)), upto[start + 1])
+
+    repeat_passes = (
+        passes_from(i) for i, (_text, delim, _own) in enumerate(parsed) if delim == "|:"
+    )
+    max_passes = max(repeat_passes, default=passes_from(0) if has_repeat else 1)
+    if len(body) * max_passes > _MAX_ABC_EXPANDED:
+        raise ValueError(
+            f"ABC tune would expand to {len(body) * max_passes} characters, above the supported "
+            f"limit of {_MAX_ABC_EXPANDED}; shorten the tune or remove repeats"
+        )
+    out: list[str] = []
+    size = 0
+    repeat_start = 0
+    passes = passes_from(0) if has_repeat else 1
+    pass_no = 1
+    ending: frozenset[int] | None = None
+    played: set[int] = set()
+    i = 0
+    while i < len(parsed):
+        text, delim, own = parsed[i]
+        closing = False
+        if delim == "|:" and (pass_no == 1 or i != repeat_start):
+            pass_no = 1
+            repeat_start = i
+            passes = passes_from(i)
+            ending = None
+        elif delim == ":|" and i != repeat_start:
+            reached = bool(own) and 2 <= min(own) <= pass_no
+            if pass_no < passes and not reached:
+                pass_no += 1
+                ending = None
+                i = repeat_start
+                if not parsed[i][1]:
+                    out.append("|")
+                    size += 1
+                continue
+            closing = pass_no >= passes and not (own and chain[i] > max(own))
+        if own is not None:
+            ending = own
+        elif closing:
+            ending = None  # the last ":|" closes the section: what follows belongs to no ending
+        if not has_repeat or ending is None or pass_no in ending:
+            piece = delim + text
+            size += len(piece)
+            if size > _MAX_ABC_EXPANDED:
+                raise ValueError(
+                    f"ABC tune would expand to more than {_MAX_ABC_EXPANDED} characters; "
+                    "shorten the tune or remove repeats"
+                )
+            out.append(piece)
+            played.add(i)
+        if closing:
+            after = double_after[i]
+            repeat_start = i if own is None else i + 1 if after is None else after
+            pass_no = 1
+            ending = None
+            passes = passes_from(repeat_start)
+        i += 1
+    if any(text.strip() and i not in played for i, (text, _delim, _own) in enumerate(parsed)):
+        return _expand_abc_repeats(body, endings_apply=False)
     return "".join(out)
 
 
@@ -832,7 +1489,7 @@ def abc_to_midi(abc_text: str, out_path: Path) -> Path:
         line = raw.split("%", 1)[0].strip()
         if not line:
             continue
-        if len(line) >= 2 and line[1] == ":" and line[0] in "XTMQLKVPZCDORSWH":
+        if len(line) >= 2 and line[1] == ":" and line[0] in "XTMQLKVPZCDORSWHwW":
             tag, val = line[0], line[2:].strip()
             if tag == "M":
                 if val == "C":
@@ -845,10 +1502,19 @@ def abc_to_midi(abc_text: str, out_path: Path) -> Path:
                 frac = Fraction(val)
                 unit_beats = float(frac * 4)
             elif tag == "Q":
-                qm = re.search(r"(?:(\d+/\d+)\s*=\s*)?(\d+(?:\.\d+)?)", val)
+                qm = re.search(r"(?:(\d+/\d+)\s*[=\s]\s*)?(\d+(?:\.\d+)?)", val)
                 if qm:
                     ref_beats = float(Fraction(qm.group(1)) * 4) if qm.group(1) else 1.0
                     bpm = float(qm.group(2)) * ref_beats
+                    if not bpm > 0:
+                        raise ValueError(
+                            f"ABC Q: tempo must be a positive number of beats per minute, got {bpm}"
+                        )
+                    if not 1 <= int(mido.bpm2tempo(bpm)) <= 16777215:
+                        raise ValueError(
+                            f"ABC Q: tempo {bpm} bpm is outside the MIDI range of "
+                            "1..16777215 microseconds per beat"
+                        )
             elif tag == "K":
                 key_acc = _key_signature_accidentals(val)
                 in_body = True
@@ -872,7 +1538,8 @@ def abc_to_midi(abc_text: str, out_path: Path) -> Path:
     )
 
     for v_idx, v_name in enumerate(voice_names):
-        body = _expand_abc_repeats(" ".join(voices[v_name]))
+        # Quoted text is never played, and a bar line or number inside it means nothing.
+        body = _expand_abc_repeats(re.sub(r'"[^"]*(?:"|$)', "", " ".join(voices[v_name])))
         beat = 0.0
         bar_acc: dict[tuple[str, int], int] = {}
         tied: dict[int, Note] = {}
@@ -887,10 +1554,6 @@ def abc_to_midi(abc_text: str, out_path: Path) -> Path:
             if ch.isspace():
                 pos += 1
                 continue
-            if ch == '"':
-                end_q = body.find('"', pos + 1)
-                pos = (end_q + 1) if end_q != -1 else len(body)
-                continue
             m = token_re.match(body, pos)
             if not m:
                 pos += 1
@@ -900,6 +1563,11 @@ def abc_to_midi(abc_text: str, out_path: Path) -> Path:
 
             if tok in ("|", "||", "|:", ":|"):
                 bar_acc.clear()
+                continue
+            if tok == "[" and body[pos : pos + 1].isdigit():
+                # A numbered ending that survived expansion: never open a chord on it.
+                while pos < len(body) and body[pos].isdigit():
+                    pos += 1
                 continue
             if tok == "[":
                 in_chord = True
@@ -1105,8 +1773,11 @@ def main(argv: list[str] | None = None) -> int:
         print(out)
     elif args.cmd == "to-json":
         guard_output(args.output)
-        data = to_json_dict(args.input)
-        args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        def encode() -> bytes:
+            text = json.dumps(to_json_dict(args.input), indent=2) + "\n"
+            return text.replace("\n", os.linesep).encode("utf-8")  # as a text file is written
+
+        _save_file(args.output, encode)
         print(args.output)
     elif args.cmd == "transpose":
         out = transpose_midi(

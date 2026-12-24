@@ -8,13 +8,19 @@ holds ``song.json`` (canonical state), ``memory.md`` (producer notes),
 from __future__ import annotations
 
 import argparse
+import errno
+import functools
 import hashlib
+import inspect
 import json
 import math
 import os
 import subprocess as sp
+from child_process import run_child
 import sys
 import tempfile
+import threading
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from uuid import uuid4
@@ -22,7 +28,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import timing
 from layout import ROOT
+from plugin_paths import engine_to_save
+from publication import NO_LOCKING
 
 SCHEMA_VERSION = 1
 SONG_GITIGNORE = """.paw_cache/
@@ -34,6 +43,12 @@ TRACK_KINDS = ("midi", "stem")
 HISTORY_DIR = ".paw_cache/undo"
 HISTORY_LIMIT = 100
 _EDIT_ROOT = ContextVar("song_edit", default=None)
+SONG_LOCK = ".paw_cache/song.lock"
+SONG_LOCK_TIMEOUT_S = 10.0
+
+
+class SongBusyError(TimeoutError):
+    """Another process kept the song's write lock for longer than an edit may wait."""
 
 
 def _now_iso() -> str:
@@ -76,6 +91,134 @@ def _write_bytes(path: Path, data: bytes) -> None:
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+
+
+# ---- one writer per song across processes ---------------------------------
+
+_HELD: dict[str, dict[str, Any]] = {}
+_HELD_GUARD = threading.Lock()
+
+
+def _try_lock(fd: int) -> bool:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError as exc:
+        if exc.errno not in NO_LOCKING:
+            raise
+        if exc.errno == errno.ENOLCK:
+            # Unlike a missing feature, this can pass, and others may hold locks meanwhile.
+            raise SongBusyError("The drive could not lock the song (no locks available); nothing was changed. "
+                                "Try again, or work on a copy on a local drive.") from exc
+        print("Warning: this drive has no file locking. Do not edit one song from two programs at once.",
+              file=sys.stderr)
+    return True
+
+
+def _unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError as exc:
+                if exc.errno not in NO_LOCKING:
+                    raise
+    finally:
+        os.close(fd)
+
+
+def _lock_file(root: Path, deadline: float) -> int:
+    path = root / SONG_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pause = 0.002
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            taken = _try_lock(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if taken:
+            # A lock file deleted and recreated meanwhile is another file: lock the current one.
+            if os.name == "nt" or os.path.samestat(os.fstat(fd), os.stat(path)):
+                return fd
+            _unlock(fd)
+            continue
+        os.close(fd)
+        if time.monotonic() >= deadline:
+            raise SongBusyError(f"Another PawMusic process is still saving {root.name}; nothing was changed.")
+        time.sleep(pause)
+        pause = min(pause * 2, 0.05)
+
+
+@contextmanager
+def song_edit(song_dir: Path):
+    """Hold the song's write lock for one whole read-modify-write.
+
+    Studio, connected agents, the CLI and jobs run in separate processes and each saves the
+    song it read. Every writer of song.json, its MIDI and its undo history takes this lock, so
+    an edit always starts from the last saved song and lands as its own undo step. Re-entering
+    it in the same thread is free; the operating system releases it when the process ends.
+    """
+    root = Path(song_dir).resolve()
+    deadline = time.monotonic() + SONG_LOCK_TIMEOUT_S
+    with _HELD_GUARD:
+        held = _HELD.setdefault(str(root), {"thread": threading.RLock(), "depth": 0, "fd": None})
+    if not held["thread"].acquire(timeout=max(0.0, SONG_LOCK_TIMEOUT_S)):
+        raise SongBusyError(f"Another edit in this process is still saving {root.name}; nothing was changed.")
+    try:
+        if held["depth"] == 0:
+            held["fd"] = _lock_file(root, deadline)
+        held["depth"] += 1
+        try:
+            yield root
+        finally:
+            held["depth"] -= 1
+            if held["depth"] == 0:
+                fd, held["fd"] = held["fd"], None
+                _unlock(fd)
+    finally:
+        held["thread"].release()
+
+
+def _song_write(fn):
+    """Run a project mutator, whose first argument is the song folder, under the song's write lock."""
+
+    first = next(iter(inspect.signature(fn).parameters))
+
+    @functools.wraps(fn)
+    def locked(*args, **kwargs):
+        if not args and first not in kwargs:
+            return fn(**kwargs)  # fails as the function itself would
+        song_dir = args[0] if args else kwargs[first]
+        # Only the first save starts from no song. Any other edit of a folder without one fails
+        # before the lock file, which would leave the folder no longer empty.
+        path = song_json_path(Path(song_dir))
+        if fn.__name__ != "save_song" and not path.is_file():
+            raise FileNotFoundError(f"Not a PawMusic song directory (missing {path})")
+        with song_edit(song_dir):
+            return fn(*args, **kwargs)
+
+    return locked
 
 
 # ---- undo / redo journal -------------------------------------------------
@@ -209,11 +352,15 @@ def _journal_append(root: Path, state: dict[str, Any]) -> None:
     _journal_save(root, {"version": 1, "index": len(states) - 1, "states": states})
 
 
-def _ensure_initial_journal(root: Path, song_bytes: bytes) -> None:
+def _ensure_initial_journal(root: Path) -> None:
     if _journal_path(root).is_file():
         return
     try:
-        _journal_save(root, {"version": 1, "index": 0, "states": [_capture_state(root, song_bytes)]})
+        with song_edit(root):
+            if _journal_path(root).is_file():
+                return
+            state = _capture_state(root, song_json_path(root).read_bytes())
+            _journal_save(root, {"version": 1, "index": 0, "states": [state]})
     except OSError as exc:
         # Read-only songs can still be auditioned. Surface the missing undo history.
         import warnings
@@ -251,28 +398,29 @@ def edit_transaction(song_dir: Path, label: str, *, audio=()):
     if _EDIT_ROOT.get() == root:
         yield
         return
-    journal = _journal_ensure_current(root)
-    before = journal["states"][journal["index"]]
+    with song_edit(root):
+        journal = _journal_ensure_current(root)
+        before = journal["states"][journal["index"]]
 
-    def preserve(state):
-        for rel in audio:
-            path = resolve_song_asset(root, rel)
-            state.setdefault("audio", {})[rel] = _store_blob(root, path.read_bytes())
+        def preserve(state):
+            for rel in audio:
+                path = resolve_song_asset(root, rel)
+                state.setdefault("audio", {})[rel] = _store_blob(root, path.read_bytes())
 
-    preserve(before)
-    if audio:
-        _journal_save(root, journal)
-    token = _EDIT_ROOT.set(root)
-    try:
-        yield
-        after = _capture_state(root, song_json_path(root).read_bytes(), label)
-        preserve(after)
-        _journal_append(root, after)
-    except Exception:
-        _restore_state(root, before)
-        raise
-    finally:
-        _EDIT_ROOT.reset(token)
+        preserve(before)
+        if audio:
+            _journal_save(root, journal)
+        token = _EDIT_ROOT.set(root)
+        try:
+            yield
+            after = _capture_state(root, song_json_path(root).read_bytes(), label)
+            preserve(after)
+            _journal_append(root, after)
+        except Exception:
+            _restore_state(root, before)
+            raise
+        finally:
+            _EDIT_ROOT.reset(token)
 
 
 def _state_response(root: Path, action: str, restored: bool, journal: dict[str, Any]) -> dict[str, Any]:
@@ -295,18 +443,28 @@ def _git_env() -> dict[str, str]:
     env.setdefault("GIT_AUTHOR_EMAIL", "producer@pawmusic.local")
     env.setdefault("GIT_COMMITTER_NAME", "PawMusic Producer")
     env.setdefault("GIT_COMMITTER_EMAIL", "producer@pawmusic.local")
+    # A credential or hook prompt must fail instead of blocking Studio forever.
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
 
+GIT_TIMEOUT_S = 120.0
+
+
 def _git(song_dir: Path, *args: str, check: bool = True) -> sp.CompletedProcess[str]:
-    cp = sp.run(
-        ["git", "-C", str(song_dir), "-c", "core.autocrlf=false", *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=_git_env(),
-    )
+    try:
+        cp = run_child(
+            ["git", "-C", str(song_dir), "-c", "core.autocrlf=false", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_git_env(),
+            stdin=sp.DEVNULL,
+            timeout=GIT_TIMEOUT_S,
+        )
+    except sp.TimeoutExpired:
+        raise RuntimeError(f"git {' '.join(args)} timed out after {GIT_TIMEOUT_S:g}s") from None
     if check and cp.returncode != 0:
         msg = (cp.stderr or cp.stdout).strip()
         raise RuntimeError(f"git {' '.join(args)} failed: {msg}")
@@ -335,10 +493,11 @@ def load_song(song_dir: Path) -> dict[str, Any]:
     data = json.loads(raw.decode("utf-8"))
     if data.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"Unsupported song.json schema_version: {data.get('schema_version')}")
-    _ensure_initial_journal(root, raw)
+    _ensure_initial_journal(root)
     return data
 
 
+@_song_write
 def save_song(song_dir: Path, data: dict[str, Any]) -> None:
     root = Path(song_dir)
     path = song_json_path(root)
@@ -383,6 +542,7 @@ def default_song(name: str, bpm: float = 120.0, key: str = "C", bars: int = 8) -
         "master": {
             "gain_db": 0.0,
             "ceiling_db": -1.0,
+            "limiter": "true_peak",
             "tail_pad_s": 2.0,
             "sidechain": None,
             "fx": [],
@@ -488,6 +648,71 @@ def verify_locks(song_dir: Path) -> list[str]:
     return verified
 
 
+def _check_track_timing(track: dict[str, Any], song_bpm: float) -> None:
+    """Validate a track's timebase fields in place; beat-locking needs audio and a source tempo."""
+    clips = track.get("clips")
+    if clips is not None and (not isinstance(clips, list) or not all(isinstance(c, dict) for c in clips)):
+        raise ValueError("clips must be a list of clip objects or null")
+    base = track.get("timebase", "seconds")
+    names = [base, *(c.get("timebase", base) for c in clips or [])]
+    if any(name not in timing.TIMEBASES for name in names):
+        raise ValueError(f"timebase must be one of {timing.TIMEBASES}")
+    if track.get("warp_mode", timing.DEFAULT_WARP_MODE) not in timing.WARP_MODES:
+        raise ValueError(f"warp_mode must be one of {timing.WARP_MODES}")
+    if "source_bpm" in track:
+        track["source_bpm"] = timing.check_bpm(track["source_bpm"], "source_bpm")
+    if "beats" not in names:
+        return
+    audio = track["kind"] == "stem" or (track.get("engine") or {}).get("type") == "audio"
+    if not audio:
+        raise ValueError(f"Track '{track['id']}' is not audio; only audio clips can be beat-locked")
+    # A take recorded in this session plays at the song tempo it was recorded at.
+    track.setdefault("source_bpm", float(song_bpm))
+
+
+PLUCK_TUNINGS = ("original", "tuned")
+
+
+def pluck_is_tuned(params: dict[str, Any] | None) -> bool:
+    """The one reading of the stored value: a pluck without it keeps the sound it was made with."""
+    return (params or {}).get("tuning") == "tuned"
+
+
+def is_pluck(engine: dict[str, Any] | None) -> bool:
+    engine = engine or {}
+    return engine.get("type", "synth") == "synth" and engine.get("name", "pluck") == "pluck"
+
+
+def is_tuned_pluck(track: dict[str, Any]) -> bool:
+    engine = track.get("engine")
+    return track.get("kind") == "midi" and is_pluck(engine) and pluck_is_tuned((engine or {}).get("params"))
+
+
+def _with_tuning(kind: str, engine: dict[str, Any], previous: dict[str, Any] | None) -> dict[str, Any]:
+    """The instrument to store on a track.
+
+    previous is the track being changed, replaced or copied. One that already
+    played the pluck keeps its own tuning, stored or not. Any other track that
+    becomes a pluck is new to it and stores the in-tune value.
+    """
+    if kind != "midi" or not is_pluck(engine):
+        return engine
+    params = dict(engine.get("params") or {})
+    if "tuning" in params:
+        if params["tuning"] not in PLUCK_TUNINGS:
+            raise ValueError(f"Pluck tuning must be one of {PLUCK_TUNINGS}")
+        return engine
+    if previous and previous.get("kind") == "midi" and is_pluck(previous.get("engine")):
+        kept = ((previous.get("engine") or {}).get("params") or {}).get("tuning")
+        if kept is None:
+            return engine
+        params["tuning"] = kept
+    else:
+        params["tuning"] = "tuned"
+    return {**engine, "params": params}
+
+
+@_song_write
 def add_track(
     song_dir: Path,
     track_id: str,
@@ -502,6 +727,10 @@ def add_track(
     automation: dict[str, list[list[float]]] | None = None,
     provenance: dict[str, Any] | None = None,
     overwrite: bool = False,
+    timebase: str | None = None,
+    source_bpm: float | None = None,
+    warp_mode: str | None = None,
+    copy_of: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if kind not in TRACK_KINDS:
         raise ValueError(f"Invalid track kind '{kind}'; expected one of {TRACK_KINDS}")
@@ -525,7 +754,8 @@ def add_track(
         "id": track_id,
         "kind": kind,
         "source": src_path.relative_to(root.resolve()).as_posix(),
-        "engine": engine if engine is not None else default_engine,
+        "engine": _with_tuning(kind, engine_to_save(engine) if engine is not None else default_engine,
+                               copy_of or song["tracks"].get(track_id)),
         "clips": clips,
         "gain_db": float(gain_db),
         "pan": float(max(-1.0, min(1.0, pan))),
@@ -538,15 +768,21 @@ def add_track(
         "lock_sha256": None,
         "provenance": provenance or {"origin": "human", "created_at": _now_iso()},
     }
+    for key, value in (("timebase", timebase), ("source_bpm", source_bpm), ("warp_mode", warp_mode)):
+        if value is not None:
+            track[key] = value
+    _check_track_timing(track, song["bpm"])
     song["tracks"][track_id] = track
     save_song(root, song)
     return track
 
 
+@_song_write
 def update_track(song_dir: Path, track_id: str, **updates: Any) -> dict[str, Any]:
     root = Path(song_dir)
     song = assert_unlocked(root, track_id)
     track = get_track(song, track_id)
+    before = dict(track)
     for k, v in updates.items():
         if v is None and k not in ("clips",):
             continue
@@ -557,16 +793,66 @@ def update_track(song_dir: Path, track_id: str, **updates: Any) -> dict[str, Any
             if not src_path.is_file():
                 raise FileNotFoundError(f"Track source does not exist: {src_path}")
             track["source"] = src_path.relative_to(root.resolve()).as_posix()
+        elif k == "engine":
+            track[k] = _with_tuning(track["kind"], engine_to_save(v), before)
         elif k == "pan":
             track["pan"] = float(max(-1.0, min(1.0, float(v))))
         elif k == "gain_db":
             track["gain_db"] = float(v)
         else:
             track[k] = v
+    _check_track_timing(track, song["bpm"])
     save_song(root, song)
     return track
 
 
+@_song_write
+def set_tempo(song_dir: Path, bpm: float) -> dict[str, Any]:
+    """Change the song tempo. MIDI and beat-locked audio follow; fixed-time audio does not.
+
+    The change is one undo step. The result names every audio track that keeps
+    its recorded speed and anything the new song end would cut off.
+    """
+    import daw
+
+    root = Path(song_dir)
+    new_bpm = timing.check_bpm(bpm)
+    song = load_song(root)
+    previous = float(song["bpm"])
+    song["bpm"] = new_bpm
+    beat_locked: list[str] = []
+    fixed_time: list[str] = []
+    for tid, track in song.get("tracks", {}).items():
+        if track["kind"] != "stem" and (track.get("engine") or {}).get("type") != "audio":
+            continue
+        # A clip may override the track, which then only speaks for a track without clips.
+        base = track.get("timebase", "seconds")
+        bases = {c.get("timebase", base) for c in track.get("clips") or []} or {base}
+        if "beats" in bases:
+            beat_locked.append(tid)
+        if "seconds" in bases:
+            fixed_time.append(tid)
+    warnings: list[str] = []
+    if new_bpm != previous:
+        for tid in fixed_time:
+            warnings.append(f"Track '{tid}' keeps its recorded speed and will not follow the new tempo")
+    if new_bpm != previous and not (song.get("loop") or {}).get("enabled"):
+        ts = song.get("time_signature", [4, 4])
+        bar_s = daw.midi_ops.beats_per_bar((int(ts[0]), int(ts[1]))) * 60.0 / new_bpm
+        end_frame = daw._song_end_frame(song, bar_s)
+        active = daw._sounding_tracks(song.get("tracks", {}))
+        lost = daw._content_past_end(root, active, new_bpm, bar_s, end_frame, master=song.get("master"))
+        for tid, info in lost.items():
+            if "notes_past_end" in info:
+                warnings.append(f"Track '{tid}' would have {info['notes_past_end']} note(s) sounding past the song end")
+            elif info.get("level_unknown") or info.get("adds_up") or info["peak_dbfs"] > daw.AUDIBLE_DBFS:
+                warnings.append(f"Track '{tid}' would play {info['seconds_past_end']:.3f} s past the song end")
+    save_song(root, song)
+    return {"bpm": new_bpm, "previous_bpm": previous, "beat_locked": beat_locked,
+            "fixed_time": fixed_time, "warnings": warnings}
+
+
+@_song_write
 def set_sections(song_dir: Path, sections: list[dict[str, Any]]) -> list[dict[str, Any]]:
     root = Path(song_dir)
     if not isinstance(sections, list):
@@ -611,6 +897,7 @@ def set_sections(song_dir: Path, sections: list[dict[str, Any]]) -> list[dict[st
     return out
 
 
+@_song_write
 def record_state(song_dir: Path, label: str | None = None) -> dict[str, Any]:
     """Record the current on-disk state as an undo step (for writes made outside save_song)."""
     root = Path(song_dir)
@@ -627,6 +914,7 @@ def record_state(song_dir: Path, label: str | None = None) -> dict[str, Any]:
     return _state_response(root, "record", False, journal) | {"song": song}
 
 
+@_song_write
 def undo(song_dir: Path) -> dict[str, Any]:
     root = Path(song_dir)
     journal = _journal_ensure_current(root)
@@ -640,6 +928,7 @@ def undo(song_dir: Path) -> dict[str, Any]:
     return _state_response(root, "undo", True, journal)
 
 
+@_song_write
 def redo(song_dir: Path) -> dict[str, Any]:
     root = Path(song_dir)
     journal = _journal_ensure_current(root)
@@ -653,6 +942,7 @@ def redo(song_dir: Path) -> dict[str, Any]:
     return _state_response(root, "redo", True, journal)
 
 
+@_song_write
 def remove_track(song_dir: Path, track_id: str) -> dict[str, Any]:
     root = Path(song_dir)
     song = assert_unlocked(root, track_id)
@@ -661,6 +951,7 @@ def remove_track(song_dir: Path, track_id: str) -> dict[str, Any]:
     return removed
 
 
+@_song_write
 def lock_track(song_dir: Path, track_id: str) -> str:
     root = Path(song_dir)
     song = load_song(root)
@@ -675,6 +966,7 @@ def lock_track(song_dir: Path, track_id: str) -> str:
     return digest
 
 
+@_song_write
 def unlock_track(song_dir: Path, track_id: str) -> None:
     root = Path(song_dir)
     song = load_song(root)
@@ -751,9 +1043,13 @@ def branch(song_dir: Path, name: str, checkout_new: bool = True) -> str:
 def _require_clean(root: Path) -> None:
     require_song_repo(root)
     # Older song bundles only ignored WAVs one directory below renders/.
-    st = _git(root, "status", "--porcelain", "--", ".", ":(exclude)renders",
-              ":(exclude).paw_cache", ":(exclude).pawmusic")
-    if st.stdout.strip():
+    paths = (".", ":(exclude)renders", ":(exclude).paw_cache", ":(exclude).pawmusic")
+    changed = _git(root, "status", "--porcelain", "--untracked-files=no", "--", *paths).stdout
+    # A recording an undone restore left behind is kept and blocks nothing: Git itself
+    # refuses a switch that would write over it.
+    added = _git(root, "ls-files", "--others", "--exclude-standard", "--", *paths,
+                 ":(exclude)takes/restored").stdout
+    if changed.strip() or added.strip():
         raise RuntimeError(
             "Uncommitted song changes present; run 'snapshot' before switching branches."
         )
@@ -764,17 +1060,24 @@ def _reset_history(root: Path) -> None:
     _journal_save(root, {"version": 1, "index": 0, "states": [state]})
 
 
+@_song_write
 def checkout(song_dir: Path, ref: str) -> str:
     root = Path(song_dir)
     load_song(root)
     _require_clean(root)
     if not ref or ref.startswith("-"):
         raise ValueError("Invalid branch name")
+    target = _git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}", check=False)
+    commit = target.stdout.strip()
+    if target.returncode == 0 and _git(root, "cat-file", "-e", commit + ":song.json", check=False).returncode:
+        raise ValueError(f"{ref!r} holds no song.json and cannot be checked out. "
+                         "A track snapshot restores its tracks instead.")
     _git(root, "checkout", ref)
     _reset_history(root)
     return current_branch(root)
 
 
+@_song_write
 def restore_snapshot(song_dir: Path, ref: str) -> dict[str, Any]:
     root = Path(song_dir)
     if not isinstance(ref, str) or not ref.strip():
@@ -870,6 +1173,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gain-db", type=float, default=0.0)
     p.add_argument("--pan", type=float, default=0.0)
     p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--timebase", choices=["seconds", "beats"],
+                   help="beats: audio follows song tempo changes at its own pitch; seconds: keeps its recorded speed")
+    p.add_argument("--source-bpm", type=float, help="Tempo the audio was recorded at (default: the song tempo)")
+    p.add_argument("--warp-mode", choices=["stretch", "slices"])
 
     p = sub.add_parser("update-track")
     p.add_argument("song_dir", type=Path)
@@ -880,6 +1187,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--solo", choices=["true", "false"])
     p.add_argument("--source")
     p.add_argument("--engine-json")
+    p.add_argument("--timebase", choices=["seconds", "beats"],
+                   help="beats: audio follows song tempo changes at its own pitch; seconds: keeps its recorded speed")
+    p.add_argument("--source-bpm", type=float, help="Tempo the audio was recorded at (default: the song tempo)")
+    p.add_argument("--warp-mode", choices=["stretch", "slices"])
+    p.add_argument("--clips-json", help="Replace the clip list; a clip may set timebase to override the track")
+
+    p = sub.add_parser("set-tempo")
+    p.add_argument("song_dir", type=Path)
+    p.add_argument("--bpm", type=float, required=True)
 
     p = sub.add_parser("remove-track")
     p.add_argument("song_dir", type=Path)
@@ -969,6 +1285,9 @@ def main(argv: list[str] | None = None) -> int:
             gain_db=args.gain_db,
             pan=args.pan,
             overwrite=args.overwrite,
+            timebase=args.timebase,
+            source_bpm=args.source_bpm,
+            warp_mode=args.warp_mode,
         )
         print(json.dumps(t, indent=2))
     elif args.cmd == "update-track":
@@ -985,8 +1304,15 @@ def main(argv: list[str] | None = None) -> int:
             kw["source"] = args.source
         if args.engine_json is not None:
             kw["engine"] = json.loads(args.engine_json)
+        for key in ("timebase", "source_bpm", "warp_mode"):
+            if getattr(args, key) is not None:
+                kw[key] = getattr(args, key)
+        if args.clips_json is not None:
+            kw["clips"] = json.loads(args.clips_json)
         t = update_track(args.song_dir, args.id, **kw)
         print(json.dumps(t, indent=2))
+    elif args.cmd == "set-tempo":
+        print(json.dumps(set_tempo(args.song_dir, args.bpm), indent=2))
     elif args.cmd == "remove-track":
         t = remove_track(args.song_dir, args.id)
         print(json.dumps({"removed": t["id"]}))

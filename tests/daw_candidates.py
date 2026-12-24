@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Tools"))
 
 import daw
+import midi_ops
 import project
 
 S = 48000
@@ -307,5 +308,21 @@ with tempfile.TemporaryDirectory() as tmp:
         by_id["match-full"]["measurements"],
         by_id["match-none"]["measurements"],
     )
+
+    # ------------------------------------------------------------------
+    # 6. A note past the song end: ranking warns, renders and exports still refuse
+    # ------------------------------------------------------------------
+    cut = tmp_path / "Cut"
+    project.init_song(cut, bars=1)
+    midi_ops.from_json({"bpm": 120, "notes": [{"beat": 3.0, "dur": 8.0, "pitch": 64, "vel": 90}]}, cut / "midi/a.mid")
+    project.add_track(cut, "a", "midi", "midi/a.mid")
+    ranked_cut = daw.render_master_candidates(cut, "rank")
+    assert len(ranked_cut) > 1
+    for c in daw.load_master_candidates(cut, "rank")["candidates"]:
+        assert any("sounding past the song end" in w for w in c["warnings"]), c["warnings"]
+    receipt = json.loads((cut / "renders/rank/render_receipt.json").read_text(encoding="utf-8"))
+    assert receipt["truncation_accepted"] is False
+    _expect_raises(ValueError, daw.render_song, cut, tag="full", encode_flac=False, measure_loudness=False, final=True)
+    _expect_raises(ValueError, daw.export_dawproject, cut, tmp_path / "cut.dawproject", "rank")
 
 print("PASS daw_candidates")

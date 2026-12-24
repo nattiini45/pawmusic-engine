@@ -515,7 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="PawMusic persistent GPU worker server")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--token")
+    ap.add_argument("--token-stdin", action="store_true", help="Read one credential line from stdin instead of generating it")
     ap.add_argument("--state-file", type=Path)
     ap.add_argument("--public-url")
     ap.add_argument("--work-dir", type=Path, default=Path(tempfile.gettempdir()) / "pawmusic_worker")
@@ -531,7 +531,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
-    token = args.token or secrets.token_urlsafe(32)
+    token = sys.stdin.readline().strip() if args.token_stdin else secrets.token_urlsafe(32)
+    if not token:
+        ap.error("Missing worker credential on stdin")
     if args.drive_dir:
         sync_weights_to_nvme(args.drive_dir, args.nvme_dir)
 

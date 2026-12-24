@@ -45,6 +45,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert res["pitches"] == [69, 72, 76], f"Expected [69, 72, 76], got {res}"
     assert out_mid.is_file()
 
+    # A hum recorded with one channel inverted still carries the melody.
+    inverted = tmp_path / "inverted.wav"
+    sf.write(str(inverted), np.stack([hum, -hum], axis=1), sr, subtype="FLOAT")
+    wide = ingest.hum_to_midi(inverted, tmp_path / "inverted.mid", bpm=120.0, min_note_s=0.15)
+    assert wide["pitches"] == [69, 72, 76], f"Expected [69, 72, 76], got {wide}"
+
     # Planted silent input -> 0 notes cleanly
     silent_wav = tmp_path / "silent.wav"
     sf.write(str(silent_wav), np.zeros(48000, dtype=np.float32), 48000, subtype="FLOAT")

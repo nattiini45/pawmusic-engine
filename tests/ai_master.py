@@ -16,6 +16,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,12 +58,14 @@ def val(flag):
 
 inp = Path(val("--input"))
 out = Path(val("--output"))
-prompt = val("--prompt")
+prompt_arg = val("--prompt")
+prompt = Path(prompt_arg).read_text(encoding="utf-8") if Path(prompt_arg).is_file() else prompt_arg
 entry = {{
     "argv": args,
     "input": str(inp),
     "output": str(out),
     "prompt": prompt,
+    "prompt_arg": prompt_arg,
     "input_exists": inp.is_file(),
     "input_sha256": hashlib.sha256(inp.read_bytes()).hexdigest() if inp.is_file() else "",
 }}
@@ -97,7 +100,7 @@ def template_for(script: Path) -> str:
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_path = Path(tmp)
-    scripts = tmp_path / "scripts {local model}"
+    scripts = tmp_path / "scripts local model"
     scripts.mkdir()
     log = tmp_path / "calls.jsonl"
 
@@ -226,7 +229,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert master.read_bytes() == master_bytes, "the command must never reach master.wav"
         assert master.stat().st_mtime_ns == master_mtime
 
-        def fake_output(template, source, output, prompt):
+        def fake_output(template, source, output, prompt, work_dir):
             samples, rate = sf.read(source, always_2d=True)
             if prompt == "short":
                 samples = samples[:1]
@@ -325,5 +328,75 @@ with tempfile.TemporaryDirectory() as tmp:
                     raise AssertionError(f"helper function {node.name} references {child.attr}")
     hashes = {name: (ROOT / "Tools" / name).read_text(encoding="utf-8") for name in ("daw.py", "project.py")}
     assert hashes["daw.py"] and hashes["project.py"]
+
+    # 9. A prompt can never become an option or a chained command: the studio
+    # writes it to a file and passes only that path. A batch file is not a
+    # program at all, and a generated path may not carry command-line syntax.
+    with tempfile.TemporaryDirectory() as probe:
+        probe_dir = Path(probe)
+        work = probe_dir / "work"
+        work.mkdir()
+        source = probe_dir / "in.wav"
+        source.write_bytes(b"inert")
+        target = probe_dir / "out.wav"
+        batch = probe_dir / "sonic.bat"
+        batch.write_text("@echo off\r\necho %* > \"%~dp0args.txt\"\r\n", encoding="utf-8")
+        batch_template = '"' + str(batch) + '" --input {input} --output {output} --prompt {prompt}'
+        refused = _expect_raises(ai_master.AiMasterError, ai_master._run_command, batch_template, source, target, "p", work)
+        assert refused.code == "ai_unconfigured", refused.code
+        assert "executable" in refused.message, refused.message
+        recorder = probe_dir / "record.py"
+        recorder.write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            "Path(sys.argv[0]).with_suffix('.argv').write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        template = '"' + sys.executable + '" "' + str(recorder) + '" --input {input} --output {output} --prompt {prompt}'
+        for payload in ("&echo>PWNED_MARKER", "x&echo>PWNED2", "--require=mod.js", "-EncodedCommand ZWNobyBwcw=="):
+            ai_master._run_command(template, source, target, payload, work)
+            recorded = recorder.with_suffix(".argv").read_text(encoding="utf-8")
+            assert payload not in recorded, recorded
+            received = json.loads(recorded)
+            prompt_arg = received[received.index("--prompt") + 1]
+            assert Path(prompt_arg).read_text(encoding="utf-8") == payload
+        for char in ("\n", "\r"):
+            folder = probe_dir / ("song" + char + "folder")
+            unsafe = _expect_raises(ai_master.AiMasterError, ai_master._run_command, template, folder / "in.wav", folder / "out.wav", "p", work)
+            assert unsafe.code == "ai_unconfigured", unsafe.code
+            assert "single line" in unsafe.message, unsafe.message
+        for name in ("Rock & Roll", "Don't Stop (live) $1!"):
+            folder = probe_dir / name
+            ai_master._run_command(template, folder / "in.wav", folder / "out.wav", "p", work)
+            received = json.loads(recorder.with_suffix(".argv").read_text(encoding="utf-8"))
+            assert received[1] == str(folder / "in.wav") and received[3] == str(folder / "out.wav"), received
+        assert not (probe_dir / "PWNED_MARKER").exists()
+
+        recorder.write_text(
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import pathlib, sys, time; time.sleep(0.5); pathlib.Path(sys.argv[1]).touch()', sys.argv[4]])\n",
+            encoding="utf-8",
+        )
+        ai_master._run_command(template, source, target, "p", work)
+        time.sleep(1.5)
+        assert not target.exists(), "a background command survived SonicMaster"
+
+    # 10. The SonicMaster command is bounded, and a program the wrapper starts
+    # is stopped with it, so the bridge never hangs on it.
+    with tempfile.TemporaryDirectory() as wait_dir:
+        wait = Path(wait_dir)
+        started = time.monotonic()
+        template = '"' + sys.executable + '" "' + str(wait / "slow.py") + '" --input {input} --output {output} --prompt {prompt}'
+        (wait / "slow.py").write_text(
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        with patch.object(ai_master, "DEFAULT_TIMEOUT_S", 1):
+            slow_err = _expect_raises(ai_master.AiMasterError, ai_master._run_command, template, wait / "in.wav", wait / "out.wav", "p", wait)
+        assert slow_err.code == "ai_failed", slow_err.code
+        assert "1 seconds" in slow_err.message, slow_err.message
+        assert time.monotonic() - started < 10, time.monotonic() - started
 
 print("PASS ai_master")
