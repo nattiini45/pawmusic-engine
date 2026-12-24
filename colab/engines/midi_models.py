@@ -33,15 +33,12 @@ PROGRAM_TIMEOUT_S = 1800
 # is cannot be turned into code execution.
 
 
-_UNSAFE_ARGUMENT_CHARS = set("&|<>^%\"'`\r\n;$()!{}")
-
-
 def _assert_safe_argument(value: str) -> None:
+    # Arguments go to an executable as a list, without a shell, so every character of a file
+    # name is literal. Only what no argument can carry whole is refused.
     for char in value:
-        if char in _UNSAFE_ARGUMENT_CHARS:
-            raise ValueError(
-                f"Refusing to pass {value!r}: it contains {char!r}, which a command line treats as syntax."
-            )
+        if char in "\r\n\x00":
+            raise ValueError(f"Refusing to pass {value!r}: an argument must be a single line.")
 
 
 def _is_windows_executable(path: str) -> bool:
@@ -100,9 +97,47 @@ def _windows_job(process: Any) -> Any:
         return None
 
 
+_CREATE_SUSPENDED = 0x4
+
+
+def _resume(process: Any) -> None:
+    """Let a child that was started suspended run, now that it is in its job."""
+    try:
+        import ctypes
+
+        resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        resume.argtypes = [ctypes.c_void_p]
+        if resume(int(process._handle)) != 0:
+            raise OSError("The configured program could not be started.")
+    except BaseException:
+        process.kill()
+        raise
+
+
+def _start_in_job(process: Any) -> Any:
+    """Put a suspended child in its job, then let it run. One that cannot be held never runs."""
+    job = None
+    try:
+        job = _windows_job(process)
+        if job is None:
+            raise OSError("The configured program could not be placed in a job object and was not run.")
+        _resume(process)
+    except BaseException:
+        process.kill()
+        process.wait()
+        _close_job(job)
+        raise
+    return job
+
+
 def _run_hidden(argv: list[str]) -> None:
     flags = {"creationflags": sp.CREATE_NO_WINDOW} if os.name == "nt" else {}
-    _open_child(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, **flags).wait()
+    process = _open_child(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, **flags)
+    try:
+        process.wait(timeout=10)
+    except sp.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def _close_job(job: Any) -> None:
@@ -189,6 +224,8 @@ def _value_file(work_dir: Path, name: str, value: Any) -> str:
 
 def _run_program(program: str, arguments: tuple[str, ...], work_dir: Path, paths: dict[str, str] | None = None, timeout: float = PROGRAM_TIMEOUT_S, **fields: Any) -> None:
     """Run the configured program with fixed options and generated paths only."""
+    if len(program) > 1 and program[0] == program[-1] == '"':
+        program = program[1:-1]  # a path with spaces is often quoted
     if any(char in program for char in "\r\n\x00"):
         raise ValueError("The configured program path must be a single line.")
     if os.name == "nt" and program.count(":") > 1:
@@ -213,7 +250,7 @@ def _run_program(program: str, arguments: tuple[str, ...], work_dir: Path, paths
         if item.startswith("{") and item.endswith("}"):
             name = item[1:-1]
             if name in known_paths:
-                value = str(known_paths[name])
+                value = os.path.abspath(known_paths[name])
             elif name in fields:
                 value = _value_file(work_dir, name, fields[name])
             else:
@@ -229,13 +266,10 @@ def _run_program(program: str, arguments: tuple[str, ...], work_dir: Path, paths
     for argument in argv[1:]:
         if argument not in literals and argument not in generated:
             raise ValueError(f"Unexpected argument: {argument!r}")
-    for name, value in fields.items():
-        if str(value) and str(value) in argv:
-            raise ValueError(f"A request value reached the argument vector: {name}")
     for argument in argv:
         _assert_safe_argument(argument)
     if os.name == "nt":
-        creationflags = sp.CREATE_NEW_PROCESS_GROUP
+        creationflags = sp.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
         if os.environ.get("PAWMUSIC_STUDIO_CHILD") == "1":
             creationflags = creationflags | sp.CREATE_NO_WINDOW
         flags = {"creationflags": creationflags}
@@ -243,7 +277,10 @@ def _run_program(program: str, arguments: tuple[str, ...], work_dir: Path, paths
         flags = {"start_new_session": True}
     # No pipes: a program started by the wrapper must not be able to hold this call open.
     process = _open_child(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, **flags)
-    job = _windows_job(process) if os.name == "nt" else None
+    job = None
+    if os.name == "nt":
+        # Suspended until it is in the job, so nothing it starts can be left outside.
+        job = _start_in_job(process)
     if os.name != "nt":
         _RUNNING.add(process.pid)
     try:

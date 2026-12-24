@@ -312,6 +312,39 @@ class BeatClipTests(unittest.TestCase):
         midi_ops.write_midi(midi_ops.MidiDocument(480, 120, (4, 4), notes, []), self.song / "midi/late.mid")
         cli(project, "add-track", self.song, "--id", "late", "--kind", "midi", "--source", "midi/late.mid", *extra)
 
+    def test_a_drum_hit_rings_past_its_short_note(self):
+        self.short_song(120)
+        notes = [midi_ops.Note(3.8, 0.1, 36, 100, 9)]
+        midi_ops.write_midi(midi_ops.MidiDocument(480, 120, (4, 4), notes, []), self.song / "midi/kick.mid")
+        cli(project, "add-track", self.song, "--id", "kick", "--kind", "midi", "--source", "midi/kick.mid")
+        with self.assertRaisesRegex(ValueError, "'kick' has 1 note"):
+            self.render("ringing")
+
+    def test_a_synth_release_past_the_end_is_refused(self):
+        self.short_song(120)
+        notes = [midi_ops.Note(3.0, 1.0, 60, 100, 0)]
+        midi_ops.write_midi(midi_ops.MidiDocument(480, 120, (4, 4), notes, []), self.song / "midi/pad.mid")
+        cli(project, "add-track", self.song, "--id", "pad", "--kind", "midi", "--source", "midi/pad.mid")
+        song = project.load_song(self.song)
+        song["tracks"]["pad"]["engine"] = {"type": "synth", "name": "pad"}
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "'pad' has 1 note"):
+            self.render("released")
+
+    def test_quiet_tails_that_add_up_across_tracks_are_refused(self):
+        self.cut_take(4, level=10 ** (-63 / 20))
+        self.add_drums()
+        self.assertEqual(self.render("one")[0]["warnings"], [])
+        cli(project, "add-track", self.song, "--id", "double", "--kind", "stem", "--source", "takes/drums.wav")
+        with self.assertRaisesRegex(ValueError, "drums.*double"):
+            self.render("two")
+
+    def test_a_tail_just_over_the_threshold_is_refused(self):
+        self.cut_take(4, level=10 ** (-59.996 / 20))
+        self.add_drums()
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("over")
+
     def test_guitar_notes_past_the_end_are_refused(self):
         self.short_song(120)
         job = {"notes": [[0.2, 72, 0.5, 100, 40, 0], [12.0, 74, 1.0, 100, 40, 0]]}
@@ -354,7 +387,8 @@ class BeatClipTests(unittest.TestCase):
         song = project.load_song(self.song)
         song["tracks"]["drums"]["sends"] = {"room": 0.0}
         project.save_song(self.song, song)
-        self.assertEqual(self.render("quiet send")[0]["warnings"], [])
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("quiet send")  # what a return does with a signal is not predicted
         song["returns"]["room"] = {"chain": [{"fx": "Gain", "gain_db": 40}], "gain_db": 0.0}
         project.save_song(self.song, song)
         with self.assertRaisesRegex(ValueError, "drums"):
@@ -363,6 +397,40 @@ class BeatClipTests(unittest.TestCase):
         project.save_song(self.song, song)
         with self.assertRaisesRegex(ValueError, "drums"):
             self.render("automated send")
+
+    def set_master(self, **changes):
+        song = project.load_song(self.song)
+        song["master"].update(changes)
+        project.save_song(self.song, song)
+
+    def test_reference_matching_that_lifts_a_cut_keeps_it_refused(self):
+        self.cut_take(4, level=10 ** (-65 / 20))
+        self.add_drums()
+        loud = np.full((4 * S, 2), 0.5, np.float32)
+        sf.write(self.song / "takes/ref.wav", loud, S, subtype="FLOAT")
+        self.set_master(reference={"path": "takes/ref.wav", "match": ["rms"], "amount": 0.0})
+        self.assertEqual(self.render("unmatched")[0]["warnings"], [])
+        self.set_master(reference={"path": "takes/ref.wav", "match": ["rms"], "amount": 1.0})
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("matched")
+
+    def test_the_maximizer_make_up_gain_counts_past_the_end(self):
+        self.cut_take(4, level=10 ** (-63 / 20))
+        self.add_drums()
+        self.set_master(ceiling_db=-6.0, limiter="true_peak")
+        self.assertEqual(self.render("true_peak")[0]["warnings"], [])
+        song = project.load_song(self.song)
+        del song["master"]["limiter"]
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("maximizer")
+        _, stems = self.render("cut", allow_truncation=True)
+        self.cut_take(4, level=10 ** (-90 / 20))
+        self.assertEqual(self.render("silent_tail")[0]["warnings"], [])
+        cli(project, "remove-track", self.song, "--id", "drums")
+        self.add_late_note("--gain-db", -80)
+        with self.assertRaisesRegex(ValueError, "late"):
+            self.render("late note")
 
     def test_a_cut_is_measured_with_its_returns_added(self):
         self.cut_take(4, level=10 ** (-63 / 20))
@@ -374,6 +442,101 @@ class BeatClipTests(unittest.TestCase):
         project.save_song(self.song, song)
         with self.assertRaisesRegex(ValueError, "drums"):
             self.render("with send")
+
+    def test_a_long_wet_delay_cannot_hide_a_cut(self):
+        self.cut_take(4)
+        self.add_drums()
+        song = project.load_song(self.song)
+        song["tracks"]["drums"]["fx"] = [{"fx": "Delay", "delay_seconds": 2.0, "mix": 1.0, "feedback": 0.0}]
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("wet delay")
+
+    def test_master_processing_makes_a_quiet_cut_count(self):
+        self.cut_take(4, level=10 ** (-70 / 20))
+        self.add_drums()
+        self.assertEqual(self.render("plain")[0]["warnings"], [])
+        for change in ({"gain_db": 24.0}, {"normalize": True, "loudness_target_lufs": -14.0},
+                       {"fx": [{"fx": "Gain", "gain_db": 40}]}):
+            song = project.load_song(self.song)
+            song["master"] = {**song["master"], "gain_db": 0.0, "loudness_target_lufs": None,
+                              "normalize": False, "fx": [], **change}
+            project.save_song(self.song, song)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "drums"):
+                self.render("processed")
+
+    def test_a_normalize_setting_that_does_nothing_does_not_count(self):
+        self.cut_take(4, level=10 ** (-70 / 20))
+        self.add_drums()
+        for change in ({"loudness_target_lufs": -14.0, "normalize": False},
+                       {"loudness_target_lufs": None, "normalize": True}):
+            song = project.load_song(self.song)
+            song["master"] = {**song["master"], **change}
+            project.save_song(self.song, song)
+            with self.subTest(change=change):
+                self.assertEqual(self.render("inactive")[0]["warnings"], [])
+
+    def test_a_damaged_or_left_over_warning_note_does_not_stick_to_the_cache(self):
+        self.add_drums()
+        self.render("first")
+        cached = list((self.song / ".paw_cache").glob("drums_*.wav"))
+        self.assertEqual(len(cached), 1)
+        note = cached[0].with_suffix(".warnings")
+        note.write_text('["cut off', encoding="utf-8")
+        self.assertEqual(self.render("after damage")[0]["warnings"], [])
+        note.write_text('["left over"]', encoding="utf-8")
+        cached[0].unlink()  # as cache pruning does
+        self.assertEqual(self.render("after pruning")[0]["warnings"], [])
+
+    def test_a_tail_the_panner_mutes_is_no_cut_even_under_normalization(self):
+        self.cut_take(4, channels=(0, 1))
+        self.add_drums()
+        song = project.load_song(self.song)
+        song["master"] = {**song["master"], "normalize": True, "loudness_target_lufs": -14.0}
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("centre")
+        cli(project, "update-track", self.song, "--id", "drums", "--pan", -1)
+        self.assertEqual(self.render("hard left")[0]["warnings"], [])
+        self.cut_take(4, level=1.0, channels=(1, 0))
+        cli(project, "update-track", self.song, "--id", "drums", "--pan", 1, "--gain-db", 30)
+        self.assertEqual(self.render("hard right")[0]["warnings"], [])
+
+    def test_normalization_makes_any_signal_past_the_end_count(self):
+        # How far it raises the mix is not known before the mix is made, so no level is safely silent.
+        self.cut_take(4, level=10 ** (-121 / 20))
+        self.add_drums()
+        self.assertEqual(self.render("plain")[0]["warnings"], [])
+        song = project.load_song(self.song)
+        song["master"] = {**song["master"], "normalize": True, "loudness_target_lufs": -14.0}
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("normalized")
+
+    def test_gain_stages_after_a_very_quiet_cut_make_it_count(self):
+        self.cut_take(4, level=10 ** (-125 / 20))
+        self.add_drums()
+        song = project.load_song(self.song)
+        song["master"] = {**song["master"], "fx": [{"fx": "Gain", "gain_db": 40}, {"fx": "Gain", "gain_db": 40}]}
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("boosted")
+
+    def test_the_fader_is_read_only_while_a_late_note_sounds(self):
+        self.short_song(120)
+        self.add_late_note()
+        song = project.load_song(self.song)
+        first = 4.0  # the second note starts at bar 2, one bar after the end
+        for points, refused in (([[0, 0], [first / 2 - 0.05, 0], [first / 2, -120]], False),
+                                ([[0, -120], [first / 2, -120], [first / 2 + 0.05, 0]], True)):
+            song["tracks"]["late"]["automation"] = {"gain_db": points}
+            project.save_song(self.song, song)
+            with self.subTest(refused=refused):
+                if refused:
+                    with self.assertRaisesRegex(ValueError, "late"):
+                        self.render("late note")
+                else:
+                    self.assertEqual(self.render("late note")[0]["warnings"], [])
 
     def earlier_receipt(self, **window):
         self.render("latest", final=False, **window)
@@ -487,6 +650,86 @@ class TempoMapTests(unittest.TestCase):
                 self.assertEqual(len(out), length)
                 np.testing.assert_allclose(out[0], seg[0], atol=1e-9)
                 np.testing.assert_allclose(out[-1], seg[-1], atol=1e-9)
+
+    def test_a_stretched_short_slice_has_no_gap(self):
+        tone = np.sin(2 * np.pi * 440 * np.arange(1500) / S)[:, None].repeat(2, 1)
+        out = timing._wsola(tone, 4000, S)
+        level = np.sqrt(np.convolve(out[:, 0] ** 2, np.ones(240) / 240, "valid"))
+        self.assertGreater(level[100:-200].min(), 0.3)
+
+    def test_a_low_tone_keeps_its_level_through_a_short_slice(self):
+        for n, length in ((2048, 4096), (4096, 9000), (2560, 2100), (5000, 3000)):
+            tone = np.cos(2 * np.pi * np.arange(n) / 1024)[:, None].repeat(2, 1)
+            out = timing._wsola(tone, length, S)[:, 0]
+            level = np.sqrt(np.convolve(out ** 2, np.ones(1024) / 1024, "valid"))
+            with self.subTest(n=n, length=length):
+                self.assertGreater(level.min(), 0.45)
+
+    def test_a_slightly_longer_short_slice_keeps_what_it_copied(self):
+        tone = np.sin(2 * np.pi * 330 * np.arange(1500) / S)[:, None].repeat(2, 1)
+        out = timing._wsola(tone, 1600, S)
+        np.testing.assert_array_equal(out[:1500], tone)
+        np.testing.assert_allclose(out[-1], tone[-1], atol=1e-9)
+
+    def test_an_attack_near_the_end_of_a_compressed_take_is_kept(self):
+        take = np.zeros((4096, 1), np.float32)
+        take[4080] = 1.0
+        for mode in timing.WARP_MODES:
+            with self.subTest(mode=mode):
+                out = timing.warp(take, [0, 4096], [0, 2048], S, mode)
+                self.assertGreater(out[2040, 0], 0.9)
+
+    def test_a_hit_the_map_leaves_no_run_up_for_is_kept(self):
+        take = np.zeros((1024, 1), np.float32)
+        take[20] = 1.0
+        for mode in timing.WARP_MODES:
+            with self.subTest(mode=mode):
+                out = timing.warp(take, [0, 32, 1024], [0, 16, 512], S, mode)
+                self.assertGreater(out[10, 0], 0.9)
+
+    def test_a_click_lands_where_the_map_puts_it(self):
+        for size, at, src, dst, lands in ((4096, 1000, [0, 1001, 4096], [0, 500, 3595], 500),
+                                          (1024, 12, [0, 40, 1024], [0, 10, 256], 3),
+                                          (1200, 1170, [0, 1200], [0, 600], 585)):
+            take = np.zeros((size, 1), np.float32)
+            take[at] = 1.0
+            for mode in timing.WARP_MODES:
+                with self.subTest(at=at, mode=mode):
+                    self.assertGreater(timing.warp(take, src, dst, S, mode)[lands, 0], 0.9)
+
+    def test_no_click_is_lost_at_either_end_or_beside_an_anchor(self):
+        lost = []
+        for size in (200, 1024, 1200, 4096):
+            for at in (0, 1, 8, 12, 15, 16, 40, size // 2, size - 40, size - 17, size - 8, size - 2, size - 1):
+                for ratio in (0.25, 0.5, 2.0, 4.0):
+                    for anchor in (None, at - 8, at + 1, at + 28, at + 40):
+                        src = [0, size] if anchor is None or not 0 < anchor < size else [0, anchor, size]
+                        dst = [0, *(point * ratio for point in src[1:])]
+                        take = np.zeros((size, 1), np.float32)
+                        take[at] = 1.0
+                        for mode in timing.WARP_MODES:
+                            if np.abs(timing.warp(take, src, dst, S, mode)).max() < 0.2:
+                                lost.append((size, at, ratio, anchor, mode))
+        self.assertEqual(lost, [])
+
+    def test_a_short_compressed_stretch_runs_into_its_anchor_without_a_step(self):
+        take = (0.5 * np.sin(2 * np.pi * 100 * np.arange(8000) / S)).astype(np.float32)
+        out = timing.warp(take, [0, 1500, 8000], [0, 750, 7250], S, "stretch")
+        self.assertLess(np.max(np.abs(np.diff(out[600:900]))), 0.05)
+
+    def test_a_tempo_too_far_from_the_recording_is_refused_in_plain_words(self):
+        take = np.sin(np.arange(8192) * 0.05).astype(np.float32)
+        for length in (8192 // 4, 8192 * 4):
+            self.assertEqual(len(timing.warp(take, [0, 8192], [0, length], S)), length)
+        for dst in ([0, 8192 // 5], [0, 8192 * 5]):
+            with self.assertRaisesRegex(ValueError, "4 times faster or slower"):
+                timing.warp(take, [0, 8192], dst, S)
+
+    def test_a_mono_take_warps_as_one_channel(self):
+        take = np.sin(np.arange(S) * 0.05).astype(np.float32)
+        out = timing.warp(take, [0, S], [0, S // 2], S)
+        self.assertEqual(out.shape, (S // 2,))
+        np.testing.assert_array_equal(out, timing.warp(take[:, None], [0, S], [0, S // 2], S)[:, 0])
 
     def test_an_opposite_polarity_hit_moves_with_the_tempo(self):
         take = np.zeros((S, 2), np.float32)

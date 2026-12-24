@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import plistlib
 import sys
 import tempfile
 import unittest
@@ -77,6 +78,77 @@ class Trust(unittest.TestCase):
             load.assert_not_called()
             child.assert_not_called()
 
+
+    def test_a_plugin_not_installed_yet_or_named_from_the_working_folder_is_saved(self):
+        project.init_song(self.root / "song", bars=1)
+        song = self.root / "song"
+        (song / "midi" / "notes.mid").write_bytes(b"fixture")
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.good)
+        for kind, leaf in (("sfz", "bank.sfz"), ("vst3", "instrument.VST3")):
+            for name, value in (("later", str(self.good / ("Later" + Path(leaf).suffix))), ("near", leaf)):
+                engine = {"type": kind, "path": value}
+                project.add_track(song, f"{name}-{kind}", "midi", "midi/notes.mid", engine=engine)
+                project.update_track(song, f"{name}-{kind}", engine=engine)
+                self.assertEqual(project.load_song(song)["tracks"][f"{name}-{kind}"]["engine"]["path"], value)
+            # The check when it loads is unchanged.
+            self.assertEqual(plugin_paths.checked_engine({"type": kind, "path": leaf})["path"],
+                             str((self.good / leaf).resolve()))
+            with self.assertRaises(FileNotFoundError):
+                daw._raw_dependencies(project.load_song(song)["tracks"][f"later-{kind}"])
+        os.chdir(self.bad)
+        with self.assertRaisesRegex(ValueError, "trusted"):
+            daw._raw_dependencies(project.load_song(song)["tracks"]["near-sfz"])
+        with self.assertRaisesRegex(ValueError, "trusted"):
+            project.add_track(song, "outside", "midi", "midi/notes.mid", engine={"type": "sfz", "path": "bank.sfz"})
+        with self.assertRaisesRegex(ValueError, "Saved plug-in sound"):
+            project.add_track(song, "damaged", "midi", "midi/notes.mid",
+                              engine={"type": "vst3", "path": str(self.good / "Later.vst3"), "state": {}})
+
+    def test_mac_vst3_bundles(self):
+        def bundle(name, binary, plist=None):
+            path = self.good / (name + ".vst3")
+            (path / "Contents" / "MacOS").mkdir(parents=True)
+            if binary:
+                (path / "Contents" / "MacOS" / binary).write_bytes(b"inert module")
+            if plist is not None:
+                (path / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": plist}))
+            return path
+
+        plain = bundle("Plain", "Plain")
+        renamed = bundle("Renamed", "Engine", plist="Engine")
+        broken = bundle("Broken", "Broken")
+        (broken / "Contents" / "Info.plist").write_bytes(b"not a property list")
+        (self.good / "outside").write_bytes(b"inert module")
+        refused = {"no binary": bundle("Empty", None), "plist names nothing": bundle("Gone", "Gone", plist="Other"),
+                   "plist names a path": bundle("Path", None, plist="../../../outside")}
+        if os.name != "nt":
+            refused["binary links outside"] = bundle("Linked", None)
+            (refused["binary links outside"] / "Contents" / "MacOS" / "Linked").symlink_to(self.good / "outside")
+        with patch.object(sys, "platform", "darwin"):
+            for good, binary in ((plain, "Plain"), (renamed, "Engine"), (broken, "Broken")):
+                with self.subTest(good.name):
+                    self.assertEqual(plugin_paths.trusted_file(good, "vst3", bundle=True), good.resolve())
+                    self.assertEqual(plugin_paths.bundle_payload(good.resolve()).name, binary)
+                    self.assertEqual(len(plugin_paths.plugin_sha256(good)), 64)
+            for case, value in refused.items():
+                with self.subTest(case), self.assertRaises(ValueError):
+                    plugin_paths.trusted_file(value, "vst3", bundle=True)
+
+    def test_a_bundle_folder_that_cannot_be_listed_is_refused(self):
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("needs a folder the user cannot list")
+        bundle = self.good / "Locked.vst3"
+        arch = bundle / "Contents" / plugin_paths._bundle_arch()
+        arch.mkdir(parents=True)
+        (arch / "Locked.so").write_bytes(b"inert module")
+        hidden = bundle / "Contents" / "Resources"
+        hidden.mkdir()
+        hidden.chmod(0)
+        self.addCleanup(hidden.chmod, 0o700)
+        with self.assertRaises(ValueError):
+            plugin_paths.bundle_payload(bundle.resolve())
 
     def test_vst3_bundle_folders(self):
         arch = plugin_paths._bundle_arch()

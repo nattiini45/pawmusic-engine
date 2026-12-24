@@ -4,9 +4,11 @@ Expectations are independent of the converter: each tone or partial is
 evaluated analytically on the 48 kHz clock, and content at or above 24 kHz in
 the source must stay below -140 dBFS instead of folding back.
 """
+import errno
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -180,6 +182,62 @@ class RenderedStemTests(Fixture):
         np.testing.assert_array_equal(daw._load_audio_stereo_48k(path, cache), fresh)
         np.testing.assert_array_equal(sf.read(kept, dtype="float32")[0], fresh)
 
+    def test_a_save_during_conversion_never_files_another_take_under_this_one(self):
+        if os.name == "nt":
+            self.skipTest("Windows does not replace a file that is open")
+        x = np.stack([tones(96000, [1000], 0.5)] * 2, 1)
+        path = self._write(x, 96000)
+        first_take = path.read_bytes()
+        expected = daw._load_audio_stereo_48k(path)
+        other = self.tmp / "other.wav"
+        sf.write(other, -x, 96000, subtype="FLOAT")
+        second_take = other.read_bytes()
+        real = daw._engine_source_hash
+
+        def replaced():  # another program saves through a temporary file
+            other.write_bytes(second_take)
+            os.replace(other, path)
+            return real()
+
+        def rewritten():  # another program saves into the file itself and keeps its time
+            path.write_bytes(second_take)
+            os.utime(path, ns=(0, 0))
+            return real()
+
+        for number, save in enumerate((replaced, rewritten)):
+            with self.subTest(save=save.__name__):
+                cache = self.tmp / f"cache{number}"
+                path.write_bytes(first_take)
+                os.utime(path, ns=(0, 0))  # an earlier save
+                with patch.object(daw, "_engine_source_hash", save):
+                    if save is rewritten:  # what was read is neither take, so no render may keep it
+                        with self.assertRaisesRegex(RuntimeError, "changed while it was read"):
+                            daw._load_audio_stereo_48k(path, cache)
+                    else:
+                        daw._load_audio_stereo_48k(path, cache)
+                path.write_bytes(first_take)
+                np.testing.assert_array_equal(daw._load_audio_stereo_48k(path, cache), expected)
+
+    def test_a_render_that_reads_a_changing_source_keeps_nothing_of_it(self):
+        x = tones(96000, [1000], 0.5)
+        other = self.tmp / "other.wav"
+        sf.write(other, np.stack([-x, -x], 1), 96000, subtype="FLOAT")
+        second_take = other.read_bytes()
+        real = daw._convert_stereo_48k
+
+        def rewritten(source):  # another program saves into the file while it is converted
+            (self.root / "takes" / "src.wav").write_bytes(second_take)
+            return real(source)
+
+        sf.write(self.root / "takes" / "src.wav", np.stack([x, x], 1), 96000, subtype="FLOAT")
+        song = project.load_song(self.root)
+        song["tracks"] = {"a": dict(id="a", kind="stem", source="takes/src.wav")}
+        project.save_song(self.root, song)
+        with patch.object(daw, "_convert_stereo_48k", rewritten):
+            with self.assertRaisesRegex(RuntimeError, "changed while it was read"):
+                daw.render_song(self.root, encode_flac=False, measure_loudness=False)
+        self.assertEqual(list((self.root / ".paw_cache").glob("*.wav")), [])
+
     def test_48k_source_is_never_copied_into_the_cache(self):
         cache = self.tmp / "cache"
         daw._load_audio_stereo_48k(self._write(tones(S, [1000], 0.5), S), cache)
@@ -221,6 +279,21 @@ class ImportTests(Fixture):
         x = (np.random.default_rng(3).standard_normal(S) * 0.1).astype(np.float32)
         y = self.take(x, S)
         np.testing.assert_array_equal(y[:, 0].astype(np.float32), x)
+
+    def test_a_deadline_that_passes_while_a_wav_is_read_stops_the_reading(self):
+        deadline = resampling.Deadline(None)
+        deadline.timeout = 1
+        read = []
+
+        def data():
+            for i in range(5):
+                read.append(i)
+                deadline.expired = i >= 1
+                yield np.zeros((1000, 2), np.float32)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            resampling._write_48k((8000, 2, data()), self.tmp / "out.wav", deadline)
+        self.assertEqual(read, [0, 1])
 
     def test_existing_take_is_not_overwritten(self):
         self.take(tones(96000, [1000]), 96000)
@@ -428,6 +501,160 @@ class StreamingTests(unittest.TestCase):
                         if when == "before_writer":
                             self.assertEqual(winners, [a])
 
+    def test_a_file_saved_over_the_name_during_an_import_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.wav"
+            sf.write(src, tones(44100, [440], 1.0), 44100, subtype="FLOAT")
+            for fails in (False, True):
+                out = Path(tmp) / f"take_{fails}.wav"
+
+                def launch(command, open_child=resampling.open_child, **options):
+                    if "f32le" in command:
+                        out.write_bytes(b"another take")
+                        if fails:
+                            raise RuntimeError("conversion failed")
+                    return open_child(command, **options)
+
+                with self.subTest(fails=fails), patch.object(resampling, "open_child", launch):
+                    with self.assertRaises(RuntimeError):
+                        resampling.decode_48k(src, out)
+                    self.assertEqual(out.read_bytes(), b"another take")
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["src.wav", "take_False.wav", "take_True.wav"])
+
+    def test_an_import_past_four_gigabytes_gets_a_header_that_holds_its_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.wav"
+            sf.write(src, tones(44100, [440], 1.0), 44100, subtype="FLOAT")
+            commands = []
+
+            def launch(command, open_child=resampling.open_child, **options):
+                commands.append(command)
+                return open_child(command, **options)
+
+            with patch.object(resampling, "open_child", launch):
+                resampling.decode_48k(src, Path(tmp) / "take.wav")
+            writer = next(c for c in commands if "f32le" in c)
+            self.assertEqual(writer[writer.index("-rf64") + 1], "auto")
+
+    def test_a_published_import_leaves_the_next_ones_reservation_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.wav"
+            sf.write(src, tones(44100, [440], 1.0), 44100, subtype="FLOAT")
+            reserved = []
+
+            def publish(part, destination, real=resampling._publish):
+                real(part, destination)
+                part.write_bytes(b"next import")
+                reserved.append(part)
+
+            with patch.object(resampling, "_publish", publish):
+                resampling.decode_48k(src, Path(tmp) / "take.wav")
+            self.assertTrue(reserved[0].exists())
+
+    def test_an_import_never_removes_anything_at_its_destination_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.wav"
+            sf.write(src, tones(44100, [440], 1.0), 44100, subtype="FLOAT")
+            out, removed, real = Path(tmp) / "take.wav", [], Path.unlink
+
+            def unlink(path, missing_ok=False):
+                removed.append(path.name)
+                real(path, missing_ok=missing_ok)
+
+            with patch.object(Path, "unlink", unlink):
+                resampling.decode_48k(src, out)
+            self.assertNotIn(out.name, removed)
+
+    def test_a_drive_without_hard_links_still_imports_and_never_writes_over(self):
+        if os.name == "nt":
+            self.skipTest("Windows renames without replacing")
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "src.wav", Path(tmp) / "take.wav"
+            sf.write(src, tones(44100, [440], 1.0), 44100, subtype="FLOAT")
+
+            def names():
+                return sorted(p.name for p in Path(tmp).iterdir())
+
+            def no_links(code):
+                return patch.object(os, "link", side_effect=OSError(code, os.strerror(code)))
+
+            for code in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                with self.subTest(code=code), no_links(code):
+                    self.assertEqual(resampling.decode_48k(src, out), 48000)
+                    self.assertEqual((sf.info(out).frames, names()), (48000, ["src.wav", "take.wav"]))
+                out.unlink()
+
+            def taken(*_):
+                out.write_bytes(b"theirs")
+                raise OSError(errno.EPERM, "Operation not permitted")
+
+            with patch.object(os, "link", side_effect=taken):
+                with self.assertRaisesRegex(RuntimeError, "saved by someone else"):
+                    resampling.decode_48k(src, out)
+            self.assertEqual((out.read_bytes(), names()), (b"theirs", ["src.wav", "take.wav"]))
+            out.unlink()
+            with no_links(errno.ENOSPC), self.assertRaisesRegex(RuntimeError, "Cannot save"):
+                resampling.decode_48k(src, out)
+            self.assertEqual(names(), ["src.wav"])
+            # A file is never removed by name, since another program may have saved its own there.
+            with no_links(errno.EPERM), patch.object(shutil, "copyfileobj", side_effect=OSError(errno.EIO, "I/O error")):
+                with self.assertRaisesRegex(RuntimeError, "Part of it may be left there"):
+                    resampling.decode_48k(src, out)
+            self.assertEqual(names(), ["src.wav", "take.wav"])
+
+    def test_a_save_over_a_just_taken_name_is_left_alone(self):
+        if os.name == "nt":
+            self.skipTest("Windows renames without replacing")
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "src.wav", Path(tmp) / "take.wav"
+            sf.write(src, tones(44100, [440], 1.0), 44100, subtype="FLOAT")
+            claim, broken = os.open, OSError(errno.EIO, "I/O error")
+
+            def claimed_then_replaced(path, flags, *args):
+                fd = claim(path, flags, *args)
+                if Path(path) == out and flags & os.O_EXCL:
+                    theirs = Path(tmp) / "theirs.wav"
+                    theirs.write_bytes(b"theirs")
+                    os.rename(theirs, out)  # as a program that saves through a temporary file does
+                return fd
+
+            def check(message):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    resampling.decode_48k(src, out)
+                self.assertEqual(out.read_bytes(), b"theirs")
+                self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["src.wav", "take.wav"])
+                out.unlink()
+
+            with patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links")), \
+                    patch.object(os, "open", claimed_then_replaced):
+                with self.subTest("saved meanwhile"):
+                    check("saved by someone else")
+                out.unlink(missing_ok=True)
+                with self.subTest("and then the import fails"), patch.object(shutil, "copyfileobj", side_effect=broken), \
+                        patch.object(os, "replace", side_effect=broken):
+                    check("Cannot save")
+
+    def test_a_long_take_name_still_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.wav"
+            sf.write(src, tones(44100, [440], 1.0), 44100, subtype="FLOAT")
+            out = Path(tmp) / ("n" * 246 + ".wav")
+            resampling.decode_48k(src, out)
+            self.assertTrue(out.stat().st_size)
+
+    def test_a_source_with_large_tags_still_imports(self):
+        # ffmpeg cannot size a header block past 32 KB when it writes to a pipe.
+        with tempfile.TemporaryDirectory() as tmp:
+            plain, src, out = Path(tmp) / "plain.wav", Path(tmp) / "tagged.flac", Path(tmp) / "take.wav"
+            sf.write(plain, tones(44100, [440], 1.0), 44100, subtype="PCM_16")
+            meta = Path(tmp) / "meta.txt"
+            meta.write_text(";FFMETADATA1\ncomment=" + "x" * 200_000 + "\n", encoding="utf-8")
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(plain), "-i", str(meta),
+                            "-map_metadata", "1", str(src)], check=True)
+            self.assertEqual(resampling.decode_48k(src, out), 48000)
+            self.assertEqual(sf.info(out).frames, 48000)
+
     def test_failed_import_leaves_no_file_and_never_touches_an_existing_one(self):
         x = np.random.default_rng(13).standard_normal((44100 * 10, 2)).astype(np.float32) * 0.1
         with tempfile.TemporaryDirectory() as tmp:
@@ -491,6 +718,14 @@ class StreamingTests(unittest.TestCase):
                     self.assertIsNotNone(writers[0].returncode)
                     self.assertTrue(writers[0].stdin.closed)
                     self.assertFalse(out.exists())
+
+
+class DecoderOptionTests(unittest.TestCase):
+    def test_ffmpeg_options_apply_to_a_plain_wav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "plain.wav", Path(tmp) / "half.wav"
+            sf.write(src, tones(48000, [440], 1.0), 48000, subtype="FLOAT")
+            self.assertEqual(resampling.decode_48k(src, out, select=("-t", "0.5")), S // 2)
 
 
 class CompareDecodeTests(unittest.TestCase):

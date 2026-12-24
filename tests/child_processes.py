@@ -15,7 +15,8 @@ import child_process
 class ChildProcesses(unittest.TestCase):
     def test_scoped(self):
         helper = ROOT / "integrations/minimax-code/miniapp/node/pawmusic_helper.py"
-        self.assertNotIn("Popen.__init__", helper.read_text(encoding="utf-8"))
+        if helper.exists():  # the Studio bridge is not part of the public engine
+            self.assertNotIn("Popen.__init__", helper.read_text(encoding="utf-8"))
         with patch.dict(os.environ, PAWMUSIC_STUDIO_CHILD="0"), patch.object(subprocess, "run") as run:
             child_process.run_child(["fixture"], check=True)
             run.assert_called_once_with(["fixture"], check=True)

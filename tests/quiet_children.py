@@ -31,7 +31,8 @@ MODULES = {"subprocess", "sp"}
 SCOPE = [
     *sorted((ROOT / "Tools").glob("*.py")),
     *sorted((ROOT / "colab/engines").glob("*.py")),
-    ROOT / "integrations/minimax-code/miniapp/node/pawmusic_helper.py",
+    # the Studio bridge, which is not part of the public engine
+    *(ROOT / "integrations/minimax-code/miniapp/node").glob("pawmusic_helper.py"),
 ]
 # One entry per launch site that is deliberately not flagged, each with its reason.
 ALLOWED = {
@@ -116,7 +117,8 @@ class StudioChildLaunches(unittest.TestCase):
     def test_model_runtime_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"PAWMUSIC_MOONBEAM_CMD": str(self._runtime(tmp)), "PAWMUSIC_STUDIO_CHILD": "1"}
-            with patch.dict(os.environ, env), patch("subprocess.Popen") as popen:
+            with patch.dict(os.environ, env), patch("subprocess.Popen") as popen, \
+                    patch.object(models, "_start_in_job", return_value=None):
                 popen.return_value = self._child()
                 models.MoonbeamEngine().run("midi_generate", {}, [], Path(tmp))
         flags = self._flags(popen)
@@ -154,7 +156,8 @@ class StudioChildLaunches(unittest.TestCase):
     def test_own_terminal_keeps_the_console(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"PAWMUSIC_MOONBEAM_CMD": str(self._runtime(tmp)), "PAWMUSIC_STUDIO_CHILD": "0"}
-            with patch.dict(os.environ, env), patch("subprocess.Popen") as popen:
+            with patch.dict(os.environ, env), patch("subprocess.Popen") as popen, \
+                    patch.object(models, "_start_in_job", return_value=None):
                 popen.return_value = self._child()
                 models.MoonbeamEngine().run("midi_generate", {}, [], Path(tmp))
         flags = self._flags(popen)

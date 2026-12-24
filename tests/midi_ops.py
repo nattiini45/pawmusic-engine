@@ -1,8 +1,12 @@
 """Regression tests for the surgical MIDI and ABC tools in Tools/midi_ops.py."""
 import contextlib
+import dataclasses
 import io
+import itertools
 import os
+import random
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,7 +43,7 @@ class SliceKeepsPatch(unittest.TestCase):
                          [("program_change", 0.0, 24)])
         self.assertEqual([(n.start_beat, n.pitch) for n in got.notes], [(0.0, 60)])
 
-    def test_rearrange_carries_patch_selection(self):
+    def test_rearrange_brings_no_patch_from_outside_a_section(self):
         src = self.root / "src.mid"
         midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0), midi.Note(4, 1, 62, 90, 0, 0)],
                             [midi.ControlEvent(0.0, "program_change", 0, 0, program=24),
@@ -50,7 +54,7 @@ class SliceKeepsPatch(unittest.TestCase):
         # Section B starts at beat 4: it inherits program 24 from before the cut and
         # then selects program 5 at its own first beat; section A follows at beat 4.
         self.assertEqual([(c.beat, c.program) for c in got.controls],
-                         [(0.0, 24), (0.0, 5), (4.0, 24)])
+                         [(0.0, 5), (4.0, 24)])
         self.assertEqual([(n.start_beat, n.pitch) for n in got.notes], [(0.0, 62), (4.0, 60)])
 
 
@@ -260,6 +264,104 @@ class SliceParameterOrder(unittest.TestCase):
         self.assertEqual(got, [(101, 0), (100, 0), (6, 12), (38, 5), (101, 0), (100, 1), (6, 70),
                                (99, 3), (98, 4), (6, 9)])
 
+    def rearranged(self, controls, order, sections=None):
+        events = [midi.ControlEvent(beat, "control_change", 0, 0, control=c, value=v) for beat, c, v in controls]
+        midi.write_midi(doc([midi.Note(b, 1, 60, 90, 0, 0) for b in range(12)], events), self.root / "src.mid")
+        midi.rearrange_midi(self.root / "src.mid", self.root / "out.mid",
+                            sections or {"A": (0, 1), "B": (1, 2), "C": (2, 3)}, order)
+        return [(round(c.beat), c.control, c.value) for c in midi.read_midi(self.root / "out.mid").controls]
+
+    def test_a_setting_stepped_with_no_coarse_value_is_left_as_it_was(self):
+        select = [(0, 101, 0), (0, 100, 0)]
+        for controls, order in (
+            ([(1, 96, 0), (5, 96, 0)], "AC"),
+            ([(0, 38, 3), (5, 96, 0), (6, 38, 9)], "AC"),
+            ([(0, 38, 127), (1, 96, 0), (5, 96, 0)], "BB"),
+            ([(1, 96, 0), (5, 96, 0)], "AAC"),
+            ([(0, 38, 127), (5, 96, 0)], "ABB"),
+            ([(0, 38, 127), (1, 96, 0), (5, 97, 0)], "AAC"),
+            ([(1, 38, 10), (5, 38, 127), (6, 96, 0)], "CAC"),
+            ([(1, 38, 127), (2, 96, 0), (9, 97, 0)], "CAC"),
+        ):
+            source = select + controls
+            copied = [(beat - start + 4 * i, control, value) for i, start in enumerate("ABC".index(n) * 4 for n in order)
+                      for beat, control, value in source if start <= beat < start + 4]
+            with self.subTest(order=order, controls=controls):
+                self.assertEqual(*([m for m in got if m[1] < 98] for got in (self.rearranged(source, list(order)), copied)))
+
+    def test_a_slice_leaves_an_unknown_setting_unselected(self):
+        # Stepped with no coarse value: selected, the slice's own steps would move an unknown value.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.sliced([(101, 0), (100, 0), (96, 0)], inside=[(97, 0)]), [(97, 0)])
+            self.assertEqual(self.sliced([(101, 0), (100, 1), (6, 40), (101, 0), (100, 0), (96, 0)], inside=[(97, 0)]),
+                             [(101, 0), (100, 1), (6, 40), (101, 127), (100, 127), (97, 0)])
+        self.assertEqual([line.split(" is ")[0] for line in err.getvalue().splitlines()],
+                         ["Warning: channel 0: RPN 0,0"] * 2)
+
+    def test_an_omitted_selector_byte_is_the_same_number_as_a_reset_one(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            got = self.sliced([(99, 1), (6, 40), (121, 0), (99, 1), (96, 0)])
+        self.assertEqual(got, [(121, 0), (99, 1), (98, 127), (6, 40), (96, 0)])
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_slice_leaves_the_selection_the_source_has(self):
+        def after(messages, followed=None):
+            followed = followed or midi._Parameters()
+            for control, value in messages:
+                followed.take(midi.ControlEvent(0.0, "control_change", 0, 0, control=control, value=value))
+            return followed
+
+        def reached(followed):
+            numbers = [127 if half is None else half.value for halves in followed.selected.values() for half in halves]
+            return numbers, followed.active if numbers != [127] * 4 else None
+
+        rpn, nrpn = [(101, 0), (100, 1)], [(99, 0), (98, 0)]
+        states = ([], [(101, 127), (100, 127)], [(101, 0), (100, 0)], rpn, nrpn, nrpn + rpn, rpn + nrpn, [(101, 0)],
+                  rpn + [(121, 0)])
+        for both in (rpn + nrpn, nrpn + rpn):
+            self.assertEqual(reached(after(both + [(121, 0)]))[0], [127] * 4)
+        for wanted, then in itertools.product(states, ([], [(100, 2)], [(98, 2)])):
+            receiver, source = midi._Parameters(), after(wanted)
+            for c in source.restore():
+                receiver.take(c)
+            with self.subTest(wanted=wanted, then=then):
+                self.assertEqual(reached(after(then, receiver)), reached(after(then, source)))
+
+    def test_a_slice_past_such_a_setting_warns_once_and_names_the_channel(self):
+        events = [midi.ControlEvent(beat, "control_change", ch, 0, control=c, value=v) for beat, ch, c, v in
+                  [(0, 0, 101, 0), (0, 0, 100, 0), (5, 0, 96, 0), (0, 3, 99, 1), (0, 3, 98, 2), (1, 3, 97, 0),
+                   (0, 5, 101, 0), (0, 5, 100, 0), (1, 5, 6, 2), (2, 5, 96, 0),
+                   (4, 7, 101, 0), (4, 7, 100, 0), (5, 7, 96, 0), (6, 7, 6, 2)]]
+        src, out = self.root / "src.mid", self.root / "out.mid"
+        midi.write_midi(doc([midi.Note(b, 1, 60, 90, 0, 0) for b in range(12)], events), src)
+        sections = {"A": (0, 1), "B": (1, 2), "C": (2, 3)}
+
+        def said(call, *args):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                call(src, out, *args)
+            return err.getvalue().splitlines()
+
+        self.assertEqual([line.split(" is ")[0] for line in said(midi.slice_midi, 2, 3)],
+                         [f"Warning: channel {name}" for name in ("0: RPN 0,0", "3: NRPN 1,2")])
+        self.assertEqual(said(midi.rearrange_midi, sections, ["B", "B", "A"]), [], "a rearrangement warns of nothing")
+
+    def test_a_private_file_stays_private_while_it_is_rewritten(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permissions")
+        target = self.root / "private.mid"
+        song = doc([midi.Note(0, 1, 60, 90, 0, 0)], [])
+        self.addCleanup(os.umask, os.umask(0o022))
+        midi.write_midi(song, target)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+        target.chmod(0o600)
+        inode = target.stat().st_ino
+        midi.write_midi(song, target)
+        self.assertEqual((target.stat().st_ino, stat.S_IMODE(target.stat().st_mode)), (inode, 0o600))
+
+    def test_a_section_that_carries_on_sends_nothing_again(self):
+        controls = [(0, 101, 0), (0, 100, 0), (1, 7, 90), (2, 96, 0), (6, 96, 0)]
+        self.assertEqual(self.rearranged(controls, ["A", "B", "C"]), controls)
+
     def test_the_selection_in_force_is_restored_for_the_slice(self):
         got = self.sliced([(101, 0), (100, 0), (6, 12), (101, 0), (100, 1)], inside=[(6, 64)])
         self.assertEqual(got, [(101, 0), (100, 0), (6, 12), (101, 0), (100, 1), (6, 64)])
@@ -267,6 +369,72 @@ class SliceParameterOrder(unittest.TestCase):
     def test_data_steps_and_a_controller_reset_are_replayed(self):
         got = self.sliced([(101, 0), (100, 0), (6, 2), (96, 0), (96, 0), (121, 0), (6, 50)])
         self.assertEqual(got, [(121, 0), (101, 0), (100, 0), (6, 2), (96, 0), (96, 0), (101, 127), (100, 127)])
+
+
+class RearrangeCopiesEachSection(unittest.TestCase):
+    """As in the public engine before this: a section brings its own messages and nothing set elsewhere."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def check(self, controls, order):
+        def read(path):
+            return [(c.beat, c.kind, c.channel, c.control, c.value, c.pitch, c.program)
+                    for c in midi.read_midi(path).controls]
+
+        notes = [midi.Note(b, 1, 60, 90, 0, 0) for b in range(16)]
+        src, out, own = (self.root / name for name in ("src.mid", "out.mid", "own.mid"))
+        midi.write_midi(doc(notes, controls), src)
+        midi.rearrange_midi(src, out, {name: (i, i + 1) for i, name in enumerate("ABCD")}, list(order))
+        starts = [4 * "ABCD".index(name) for name in order]
+        copied = [dataclasses.replace(c, beat=4 * i + c.beat - start) for i, start in enumerate(starts)
+                  for c in midi.read_midi(src).controls if start <= c.beat < start + 4]
+        midi.write_midi(doc([midi.Note(b, 1, 60, 90, 0, 0) for b in range(4 * len(order))], copied), own)
+        self.assertEqual(read(out), read(own))
+        return [(int(beat), control, value) if kind == "control_change" else (int(beat), kind, program)
+                for beat, kind, _, control, value, _, program in read(out)]
+
+    def test_random_files_keep_each_sections_own_messages(self):
+        rng = random.Random(7)
+        for case in range(150):
+            controls = []
+            for beat in sorted(rng.randrange(16) for _ in range(rng.randint(1, 16))):
+                channel, kind = rng.choice([0, 0, 1]), rng.choice(["control_change"] * 6 + ["program_change", "pitchwheel"])
+                if kind == "program_change":
+                    controls.append(midi.ControlEvent(beat, kind, channel, 0, program=rng.randrange(4)))
+                elif kind == "pitchwheel":
+                    controls.append(midi.ControlEvent(beat, kind, channel, 0, pitch=rng.choice([0, 4096])))
+                else:
+                    controls.append(midi.ControlEvent(
+                        beat, kind, channel, 0, control=rng.choice([0, 1, 6, 7, 10, 11, 32, 38, 64, 96, 100, 101, 121]),
+                        value=rng.choice([0, 1, 64, 127])))
+            with self.subTest(case=case):
+                self.check(controls, [rng.choice("ABCD") for _ in range(rng.randint(1, 4))])
+
+    def test_nothing_set_in_a_skipped_bar_follows_a_jump(self):
+        def cc(beat, control, value):
+            return midi.ControlEvent(beat, "control_change", 0, 0, control=control, value=value)
+
+        program = midi.ControlEvent(0, "program_change", 0, 0, program=5)
+        self.assertEqual(self.check([program, cc(5, 0, 1)], "CA"), [(4, "program_change", 5)], "bank")
+        self.assertEqual(self.check([cc(5, 101, 0), cc(5, 100, 0), cc(5, 6, 12)], "CA"), [], "bend range")
+        self.assertEqual(self.check([cc(5, 64, 127)], "AC"), [], "pedal")
+        self.assertEqual(self.check([cc(5, 7, 0)], "CA"), [], "volume")
+
+
+class LongParameterHistory(unittest.TestCase):
+    def test_many_data_steps_are_followed_in_one_pass(self):
+        parameters = midi._Parameters()
+        for number in (101, 100):
+            parameters.take(midi.ControlEvent(0.0, "control_change", 0, control=number, value=0))
+        step = midi.ControlEvent(0.0, "control_change", 0, control=96, value=0)
+        started = time.monotonic()
+        for _ in range(100000):
+            parameters.take(step)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertEqual(len(parameters.restore()), 100002)
 
 
 class MeterGrid(unittest.TestCase):
@@ -304,6 +472,14 @@ class AbcEndings(unittest.TestCase):
         notes = self.tune("|:C D|[1E F|G A:|2B c|d e|")
         self.assertEqual([n.pitch for n in notes],
                          [60, 62, 64, 65, 67, 69, 60, 62, 71, 72, 74, 76])
+
+    def test_an_ending_label_needs_no_bar_line_before_it(self):
+        self.assertEqual([n.pitch for n in self.tune("|: C [1 D :|[2 E |")], [60, 62, 60, 64])
+        self.assertEqual([n.pitch for n in self.tune('|: "[1" C D :|')], [60, 62, 60, 62])
+
+    def test_bar_lines_inside_quoted_text_are_not_read(self):
+        self.assertEqual([n.pitch for n in self.tune('C "x:|" C|')], [60, 60])
+        self.assertEqual([n.pitch for n in self.tune('"|:" C D "[2" E F|')], [60, 62, 64, 65])
 
     def test_bar_line_ending_form(self):
         notes = self.tune("|:C D|1E F|G A:|2B c|d e|")
@@ -350,6 +526,16 @@ class AbcEndings(unittest.TestCase):
         started = time.monotonic()
         midi._expand_abc_repeats("|: C " * 20000 + "D :|")
         self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_an_unnumbered_second_ending_keeps_its_first_bar(self):
+        for body in ("|:C|1 D:| E | F |]", "|:C|[1 D:| E | F |]", "C|1 D:| E | F |]"):
+            self.assertEqual([n.pitch for n in self.tune(body)], [60, 62, 60, 64, 65], body)
+        notes = self.tune("|:C|1 D:| E |:F|1 G:| A |]")
+        self.assertEqual([n.pitch for n in notes], [60, 62, 60, 64, 65, 67, 65, 69])
+
+    def test_endings_that_do_not_fit_their_repeat_leave_no_bar_out(self):
+        for body in ("|C:|1 D", "|:C:|1 D|", "|3 C:|2 D"):
+            self.assertEqual(set(n.pitch for n in self.tune(body)), {60, 62}, body)
 
     def test_chords_still_parse(self):
         notes = self.tune("[CEG]2 z |")
@@ -414,6 +600,13 @@ class FromJsonValidation(unittest.TestCase):
         self.expect({"bpm": -120, "notes": []}, "bpm")
         self.expect({"time_signature": [4, 3], "notes": []}, "time_signature")
 
+    def test_fractions_and_booleans_are_not_integers(self):
+        self.expect({"ticks_per_beat": 960.9, "notes": []}, "ticks_per_beat")
+        self.expect({"time_signature": [4, 4.5], "notes": []}, "time_signature denominator")
+        self.expect({"notes": [{"beat": 0, "pitch": 60.5}]}, "pitch")
+        self.expect({"notes": [{"beat": 0, "pitch": 60, "vel": True}]}, "velocity")
+        self.expect({"notes": [{"beat": 0, "pitch": float("inf")}]}, "pitch")
+
     def test_out_of_range_controls(self):
         self.expect({"notes": [], "cc": [{"beat": 0, "ch": 0, "control": 200, "value": 10}]}, "control")
         self.expect({"notes": [], "programs": [{"beat": 0, "ch": 0, "program": 300}]}, "program")
@@ -433,6 +626,30 @@ class FromJsonValidation(unittest.TestCase):
         out = self.root / "ok.mid"
         midi.from_json({"bpm": 120, "notes": [{"beat": 0, "dur": 1, "pitch": 60, "vel": 90, "ch": 9}]}, out)
         self.assertEqual([(n.pitch, n.channel) for n in midi.read_midi(out).notes], [(60, 9)])
+
+
+class TempoEntries(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name) / "out.mid"
+
+    def test_the_later_of_two_changes_on_one_tick_wins(self):
+        midi.from_json({"bpm": 120, "tempo_map": [[2.0, 60], [1.99999, 240]]}, self.out)
+        tempos = [bpm for _beat, bpm in midi.to_json_dict(self.out)["tempo_map"]]
+        self.assertEqual(tempos[-1], 60.0)
+
+    def test_a_change_without_a_bpm_is_named(self):
+        for entry in ([4], [4, None], {"beat": 4}):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "tempo_map"):
+                midi.from_json({"tempo_map": [[0, 120], entry]}, self.out)
+
+    def test_an_exported_long_beat_unit_imports_again(self):
+        mid = mido.MidiFile(ticks_per_beat=480)
+        mid.tracks.append(mido.MidiTrack([mido.MetaMessage("time_signature", numerator=1, denominator=256)]))
+        mid.save(str(self.out))
+        midi.from_json(midi.to_json_dict(self.out), self.out)
+        self.assertEqual(midi.to_json_dict(self.out)["time_signature"], [1, 256])
 
 
 class InspectMixedMeter(unittest.TestCase):
@@ -499,11 +716,119 @@ class AtomicWrite(unittest.TestCase):
         midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), src)
         target = self.root / "a.json"
         target.write_text("keep", encoding="utf-8")
-        with patch("os.replace", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
+        with patch("json.dumps", side_effect=ValueError("cannot encode")):
+            with self.assertRaises(ValueError):
                 midi.main(["to-json", str(src), str(target)])
         self.assertEqual(target.read_text(encoding="utf-8"), "keep")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["a.json", "a.mid"])
+
+    def test_a_file_saved_under_a_new_name_meanwhile_is_not_replaced(self):
+        target = self.root / "new.mid"
+        real = mido.MidiFile.save
+
+        def saved_meanwhile(*args, **kwargs):
+            target.write_bytes(b"theirs")
+            return real(*args, **kwargs)
+
+        with patch.object(mido.MidiFile, "save", saved_meanwhile):
+            with self.assertRaises(FileExistsError):
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(target.read_bytes(), b"theirs")
+        self.assertEqual([p.name for p in self.root.iterdir()], ["new.mid"])
+
+    @unittest.skipIf(os.name == "nt", "Windows does not let another program remove an open file")
+    def test_a_file_recreated_under_the_name_meanwhile_is_not_overwritten(self):
+        target = self.root / "a.mid"
+        real = mido.MidiFile.save
+
+        def recreated_meanwhile(*args, **kwargs):  # removed first, so its number is free to be given again
+            target.unlink()
+            target.write_bytes(b"theirs")
+            return real(*args, **kwargs)
+
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        with patch.object(mido.MidiFile, "save", recreated_meanwhile):
+            with self.assertRaisesRegex(OSError, "replaced while saving"):
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(target.read_bytes(), b"theirs")
+
+    @unittest.skipIf(os.name == "nt", "making a link needs extra rights on Windows")
+    def test_a_link_to_a_missing_file_never_overwrites_one_created_meanwhile(self):
+        real_file, link = self.root / "real.mid", self.root / "link.mid"
+        link.symlink_to(real_file)
+        real = mido.MidiFile.save
+
+        def created_meanwhile(*args, **kwargs):
+            real_file.write_bytes(b"theirs")
+            return real(*args, **kwargs)
+
+        with patch.object(mido.MidiFile, "save", created_meanwhile):
+            with self.assertRaises(FileExistsError):
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), link)
+        self.assertEqual(real_file.read_bytes(), b"theirs")
+        real_file.unlink()
+        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), link)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(midi.read_midi(real_file).notes[0].pitch, 72)
+
+    @unittest.skipIf(os.name == "nt", "making a link needs extra rights on Windows")
+    def test_a_link_to_a_missing_file_pointed_elsewhere_meanwhile_is_not_followed_blindly(self):
+        first, second, link = self.root / "a.mid", self.root / "b.mid", self.root / "link.mid"
+        link.symlink_to(first)
+        real = mido.MidiFile.save
+
+        def pointed_elsewhere(*args, **kwargs):
+            link.unlink()
+            link.symlink_to(second)
+            return real(*args, **kwargs)
+
+        with patch.object(mido.MidiFile, "save", pointed_elsewhere):
+            with self.assertRaisesRegex(OSError, "replaced while saving"):
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), link)
+        self.assertFalse(first.exists() or second.exists())
+
+        link.unlink()
+        link.symlink_to(first)
+        real_open = Path.open
+
+        def pointed_elsewhere_late(path, mode="r", *args, **kwargs):
+            if mode == "xb":  # after the last look at the link, before the file is made
+                link.unlink()
+                link.symlink_to(second)
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", pointed_elsewhere_late):
+            with self.assertRaises(OSError):
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), link)
+        self.assertEqual(first.read_bytes(), b"")  # created, never filled, and not removed by name
+        self.assertFalse(second.exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows does not let another program replace an open file")
+    def test_a_file_swapped_in_under_the_name_meanwhile_is_not_overwritten(self):
+        target = self.root / "a.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        real = mido.MidiFile.save
+
+        def saved_meanwhile(*args, **kwargs):  # another program saves through a temporary file
+            other = self.root / "other"
+            other.write_bytes(b"theirs")
+            os.replace(other, target)
+            return real(*args, **kwargs)
+
+        with patch.object(mido.MidiFile, "save", saved_meanwhile):
+            with self.assertRaisesRegex(OSError, "replaced while saving"):
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(target.read_bytes(), b"theirs")
+
+    def test_a_folder_that_allows_no_new_files_still_takes_a_rewrite(self):
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("needs POSIX permissions that apply to the caller")
+        target = self.root / "a.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        self.root.chmod(0o500)
+        self.addCleanup(self.root.chmod, 0o700)
+        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(midi.read_midi(target).notes[0].pitch, 72)
 
 
 class AbcHostileRepeat(unittest.TestCase):
@@ -616,7 +941,7 @@ class AbcTempoField(unittest.TestCase):
 
 
 class ReplaceOpenTarget(unittest.TestCase):
-    """An open target must fail loudly, never fall back to a non-atomic write."""
+    """A target another program blocks fails loudly and is left as it was."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -627,41 +952,19 @@ class ReplaceOpenTarget(unittest.TestCase):
         target = self.root / "a.mid"
         midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
         before = target.read_bytes()
-        with patch("os.replace", side_effect=PermissionError(13, "Permission denied")):
+        with patch("os.open", side_effect=PermissionError(13, "Permission denied")):
             with self.assertRaises(PermissionError) as ctx:
                 midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
         self.assertIn("open in another program", str(ctx.exception))
         self.assertEqual(target.read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["a.mid"])
 
-    def test_replace_is_retried_before_failing(self):
-        target = self.root / "b.mid"
-        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
-        real = os.replace
-        calls = []
-
-        def flaky(src, dst):
-            calls.append(dst)
-            if len(calls) < 3:
-                raise PermissionError(13, "Permission denied")
-            return real(src, dst)
-
-        with patch("os.replace", side_effect=flaky):
-            midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
-        self.assertEqual(len(calls), 3)
-        self.assertEqual([n.pitch for n in midi.read_midi(target).notes], [72])
-
     @unittest.skipUnless(sys.platform == "win32", "Windows-only open-handle behaviour")
-    def test_real_open_handle_is_reported(self):
+    def test_a_file_held_open_for_reading_is_still_rewritten(self):
         target = self.root / "c.mid"
         midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
-        before = target.read_bytes()
         with open(target, "rb"):
-            with self.assertRaises(PermissionError) as ctx:
-                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
-            self.assertIn("open in another program", str(ctx.exception))
-        self.assertEqual(target.read_bytes(), before)
-        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+            midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
         self.assertEqual([n.pitch for n in midi.read_midi(target).notes], [72])
 
     def test_rewrite_preserves_the_existing_file_mode(self):
@@ -681,6 +984,13 @@ class ReplaceOpenTarget(unittest.TestCase):
                 midi.transpose_midi(src, out, 1)
         self.assertEqual(out.read_bytes(), b"previous")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["out.mid", "src.mid"])
+
+    def test_transpose_takes_an_output_path_given_as_text(self):
+        src = self.root / "src.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), src)
+        out = str(self.root / "new" / "out.mid")
+        self.assertEqual(midi.transpose_midi(src, out, 1), out)
+        self.assertEqual([n.pitch for n in midi.read_midi(Path(out)).notes], [61])
 
 
 class InspectMeterMapBound(unittest.TestCase):
@@ -816,19 +1126,87 @@ class ReplaceBlockerCases(unittest.TestCase):
         target = self.root / "acl.mid"
         midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
         before = target.read_bytes()
-        calls = []
-
-        def denied(src, dst):
-            calls.append(dst)
-            raise PermissionError(13, "Permission denied")
-
-        with patch("os.replace", side_effect=denied), patch("os.access", return_value=False):
+        with patch("os.open", side_effect=PermissionError(13, "Permission denied")) as write, \
+                patch("os.access", return_value=False):
             with self.assertRaises(PermissionError) as ctx:
                 midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
         self.assertIn("permission", str(ctx.exception).lower())
         self.assertNotIn("open in another program", str(ctx.exception))
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(write.call_count, 1)
         self.assertEqual(target.read_bytes(), before)
+
+    def test_a_holder_that_denies_writing_is_not_reported_as_missing_permission(self):
+        target = self.root / "held.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        with patch("os.open", side_effect=PermissionError(13, "held")), \
+                patch.object(midi, "_windows_access", return_value="open"):
+            with self.assertRaises(PermissionError) as ctx:
+                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertIn("another program", str(ctx.exception))
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_an_owner_without_the_write_bit_is_refused_though_others_have_it(self):
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("needs POSIX permissions that apply to the caller")
+        target = self.root / "group.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        before = target.read_bytes()
+        target.chmod(0o466)
+        with self.assertRaises(PermissionError):
+            midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_the_longest_file_name_can_be_saved_and_saved_again(self):
+        if os.name == "nt":
+            self.skipTest("Windows limits the whole path first")
+        for length in (242, 255):
+            target = self.root / ("n" * (length - 4) + ".mid")
+            for pitch in (60, 72):
+                midi.write_midi(doc([midi.Note(0, 1, pitch, 90, 0, 0)]), target)
+                self.assertEqual(midi.read_midi(target).notes[0].pitch, pitch)
+        self.assertEqual(sorted(len(name) for name in os.listdir(self.root)), [242, 255])
+
+    def test_a_rewrite_keeps_the_group_that_could_read_the_file(self):
+        others = [group for group in os.getgroups() if group != os.getegid()] if os.name != "nt" else []
+        if not others:
+            self.skipTest("needs POSIX and a second group")
+        target = self.root / "shared.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        os.chown(target, -1, others[0])
+        target.chmod(0o640)
+        inode = target.stat().st_ino
+        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        kept = target.stat()
+        self.assertEqual((kept.st_ino, kept.st_gid, stat.S_IMODE(kept.st_mode)), (inode, others[0], 0o640))
+
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "needs Linux access lists")
+    def test_a_rewrite_leaves_access_lists_as_they_were(self):
+        def acl(*entries):  # Linux's stored form: version 2, then (tag, permissions, user or group)
+            return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+
+        unset = 0xFFFFFFFF
+        # The owner and one named person read and write; the file's group gets nothing.
+        named = acl((1, 6, unset), (2, 6, 65534), (4, 0, unset), (0x10, 6, unset), (0x20, 0, unset))
+        target = self.root / "shared.mid"
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        try:
+            os.setxattr(target, "system.posix_acl_access", named)
+        except OSError:
+            self.skipTest("this file system has no access lists")
+        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
+        self.assertEqual(os.getxattr(target, "system.posix_acl_access"), named)
+        self.assertEqual(midi.read_midi(target).notes[0].pitch, 72)
+
+        # A folder that hands new files an access list must not add it to a file that has none.
+        os.removexattr(target, "system.posix_acl_access")
+        target.chmod(0o640)
+        os.setxattr(self.root, "system.posix_acl_default", named)
+        midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
+        self.assertNotIn("system.posix_acl_access", os.listxattr(target))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+        self.assertEqual(os.listdir(self.root), ["shared.mid"])
 
     def test_directory_target_is_named_and_not_retried(self):
         target = self.root / "dir.mid"
@@ -846,13 +1224,11 @@ class ReplaceBlockerCases(unittest.TestCase):
         self.assertEqual(len(calls), 0)
 
     @unittest.skipUnless(sys.platform == "win32", "needs icacls and a real deny-DELETE ACL")
-    def test_deny_delete_acl_is_reported_as_permission(self):
+    def test_a_deny_delete_acl_does_not_stop_a_rewrite(self):
         target = self.root / "deny.mid"
         midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
-        before = target.read_bytes()
         user = os.environ.get("USERNAME", "")
-        # A file-only deny does not block a replace while the directory still grants
-        # DELETE_CHILD, which is the case in the OS temp directory.
+        # Writing where the file is needs no right to delete it, as in the public engine.
         denies = [subprocess.run(["icacls", str(path), "/deny", f"{user}:({right})"],
                                  capture_output=True, text=True, errors="replace")
                   for path, right in ((target, "D"), (self.root, "DC"))]
@@ -861,24 +1237,10 @@ class ReplaceBlockerCases(unittest.TestCase):
         for path in (target, self.root):
             self.addCleanup(subprocess.run, ["icacls", str(path), "/reset"],
                             capture_output=True, text=True, errors="replace")
-        real = os.replace
-        calls = []
-
-        def counting(src, dst):
-            calls.append(dst)
-            return real(src, dst)
-
-        with patch("os.replace", side_effect=counting):
-            with self.assertRaises(PermissionError) as ctx:
-                midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
-        self.assertIn("permission", str(ctx.exception).lower())
-        self.assertNotIn("open in another program", str(ctx.exception))
-        self.assertEqual(len(calls), 1)
-        # The deny also blocks the read this comparison needs, so restore the rights
-        # first; resetting an ACL cannot change the bytes.
+        midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), target)
         for path in (target, self.root):
             subprocess.run(["icacls", str(path), "/reset"], capture_output=True, text=True, errors="replace")
-        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual([n.pitch for n in midi.read_midi(target).notes], [72])
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["deny.mid"])
 
 

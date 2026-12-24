@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
 import daw
 import midi_ops
 import project
+import versions
 
 
 class SongCase(unittest.TestCase):
@@ -74,6 +75,19 @@ class CacheKeyTests(SongCase):
         self.assertEqual(before, self.key())
         with patch.object(daw.pedalboard, "__version__", "999.0.0"):
             self.assertNotEqual(before, self.key())
+
+    def test_key_changes_with_the_numeric_libraries(self):
+        daw.sf.write(self.root / "take.wav", daw.np.zeros(4410), 44100)
+        take = dict(id="t", kind="stem", source="take.wav")
+
+        def key():
+            return daw._track_cache_key(self.root, take, 120.0, daw.S, 0, daw.S)
+
+        before, engine = key(), versions._engine()
+        for library in (daw.np, daw.scipy):
+            with self.subTest(library=library.__name__), patch.object(library, "__version__", "999.0.0"):
+                self.assertNotEqual(before, key())
+                self.assertNotEqual(engine, versions._engine())
 
     def test_upgrade_invalidates_rendered_stems(self):
         self.assertEqual(self.render()["cached_tracks"], [])

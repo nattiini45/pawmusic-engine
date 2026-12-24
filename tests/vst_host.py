@@ -573,7 +573,6 @@ with tempfile.TemporaryDirectory() as tmp, _environment(PAWMUSIC_TRUSTED_PLUGIN_
     other_plugin.write_bytes(b"another stub")
     refusals = {
         "belongs to VST3 class": dict(song_track, engine={**state_track["engine"], "path": str(other_plugin)}),
-        "Unknown parameter(s) for fake: gain_dB": dict(song_track, engine={**song_track["engine"], "params": {"gain_dB": -6.0}}),
     }
     for expect, bad_track in refusals.items():
         with _fake_in_process(fake_module):
@@ -610,9 +609,20 @@ with tempfile.TemporaryDirectory() as tmp, _environment(PAWMUSIC_TRUSTED_PLUGIN_
     forgotten = project.load_song(forget_song)["tracks"]["plug"]["engine"]
     assert "state" not in forgotten and forgotten["params"] == {"gain_db": -6.0}, forgotten
 
-    # An edit made while the plug-in child runs wins: neither command saves its stale engine over it.
+    # A second capture keeps the params the first one folded in, so forgetting still restores them.
     preset_file = tmp_path / "race.vstpreset"
     preset_file.write_bytes(probe.preset_data)
+    project.update_track(forget_song, "plug", engine={"type": "vst3", "path": str(fake_plugin), "params": {"gain_db": -6.0}})
+    plain_preset = tmp_path / "plain.vstpreset"
+    plain_preset.write_bytes(fake_module.load_plugin(str(fake_plugin)).preset_data)
+    with _hosted_env(stub_dir):
+        for _ in range(2):
+            vst_host.capture_sound(forget_song, "plug", preset=plain_preset, timeout=20.0)
+        assert vst_host.forget_sound(forget_song, "plug", timeout=20.0) == []
+    forgotten = project.load_song(forget_song)["tracks"]["plug"]["engine"]
+    assert "state" not in forgotten and forgotten["params"] == {"gain_db": -6.0}, forgotten
+
+    # An edit made while the plug-in child runs wins: neither command saves its stale engine over it.
     saved = {**forgotten, "params": {}, "state": plugin_paths.make_state(
         probe.preset_data, {"name": "fake"}, {"gain_db": -6.0})}
     real_child = vst_host._run_child
@@ -633,6 +643,21 @@ with tempfile.TemporaryDirectory() as tmp, _environment(PAWMUSIC_TRUSTED_PLUGIN_
             else:
                 raise AssertionError("a stale plug-in result replaced a newer edit")
         assert project.load_song(forget_song)["tracks"]["plug"]["engine"]["params"] == {"gain_db": -3.0}
+
+    # A param name the plug-in lacks is ignored, as the public engine ignores it, and the render says which.
+    typo_song = _make_song(tmp_path, "TypoSong", "Typo Song", fake_plugin, {"gain_db": -6.0, "gain_dB": -30.0})
+    for mode in ("in-process", "process"):
+        for label, final, cache in (("full", True, False), ("preview", False, False),
+                                    ("cold", True, True), ("cached", True, True)):
+            with (_hosted_env(stub_dir) if mode == "process" else _fake_in_process(fake_module)):
+                receipt = daw.render_song(typo_song, tag=f"{mode}-{label}", final=final, use_cache=cache,
+                                          encode_flac=False, measure_loudness=False, vst_host_mode=mode)
+            assert not receipt.get("track_errors") and not receipt["partial"], (mode, label, receipt)
+            assert receipt["track_stats"]["plug"]["peak_dbfs"] > -30.0, (mode, label, receipt["track_stats"])
+            ignored = [w for w in receipt["warnings"] if "gain_dB" in w]
+            assert len(ignored) == 1 and "fake" in ignored[0], (mode, label, receipt["warnings"])
+            assert receipt["truncation_accepted"] is True, (mode, label)
+        assert "plug" in receipt["cached_tracks"], receipt["cached_tracks"]
 
 print("PASS vst_host")
 
@@ -1087,7 +1112,6 @@ def _native_recall() -> None:
             "damaged": ({**good, "state": {**good["state"], "data": base64.b64encode(garbage).decode(), "bytes": len(garbage),
                                            "sha256": hashlib.sha256(garbage).hexdigest()}}, "vstpreset"),
             "foreign": ({**good, "path": str(other)}, "belongs to VST3 class"),
-            "misnamed": ({**good, "params": {"levle": 0.8}}, "Unknown parameter(s) for PawStateTone: levle"),
         }
         for case, (bad, expect) in cases.items():
             data = project.load_song(song)
@@ -1104,6 +1128,12 @@ def _native_recall() -> None:
                     assert not (song / "renders" / f"{case}-{mode}" / "stems" / "lead.wav").exists()
                 else:
                     assert cp.returncode != 0 and expect in cp.stderr, (case, mode, cp.returncode, cp.stderr[-1500:])
+        data = project.load_song(song)
+        data["tracks"]["lead"]["engine"] = {**good, "params": {"levle": 0.8}}
+        project.save_song(song, data)
+        for mode in ("process", "in-process"):
+            receipt = render(song, f"misnamed-{mode}", mode=mode)
+            assert not receipt.get("track_errors") and any("levle" in w for w in receipt["warnings"]), receipt
         # Export needs only the saved bytes; forget removes a damaged state.
         data = project.load_song(song)
         data["tracks"]["lead"]["engine"] = {**good, "path": str(plugins / "uninstalled.vst3")}

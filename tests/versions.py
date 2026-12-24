@@ -1,5 +1,7 @@
 """Synthetic version and history regression checks. Never opens a real song."""
 from pathlib import Path
+import os
+import shutil
 import subprocess
 import tempfile
 import sys
@@ -230,6 +232,28 @@ def snapshot_checkout(root):
     project.checkout(root, "main")
 
 
+def rewritten_midi_comes_back(root):
+    """A MIDI file rewritten where it is comes back byte for byte, from undo and from a snapshot."""
+    project.init_song(root, bars=1)
+    path = root / "midi/bass.mid"
+    _notes(path, [36, 38])
+    project.add_track(root, "bass", "midi", "midi/bass.mid")
+    old = path.read_bytes()
+    saved = versions.save(root, "First take")["commit"]
+    with project.edit_transaction(root, "Transpose"):
+        midi_ops.transpose_midi(path, path, 2)
+    new = path.read_bytes()
+    assert new != old
+    project.undo(root)
+    assert path.read_bytes() == old
+    project.redo(root)
+    assert path.read_bytes() == new
+    versions.restore_scope(root, saved, ["bass"])
+    assert (root / project.load_song(root)["tracks"]["bass"]["source"]).read_bytes() == old
+    project.undo(root)
+    assert path.read_bytes() == new
+
+
 def restore_unjournaled_source(root):
     """A source the undo history does not record is restored beside the newer file, never over it."""
     project.init_song(root, bars=1)
@@ -298,6 +322,320 @@ def restore_missing_source(root):
         project.undo(song)
         project.redo(song)
         assert restored() == old, kind
+
+
+SNAPSHOT = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import versions
+print(versions.save_tracks(sys.argv[2], ["a"], "during a restore")["ref"])
+"""
+
+
+def snapshot_during_restore(root):
+    """A snapshot another process saves while a restore is halfway records one state, never a mix."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/a.mid", [60])
+    project.add_track(root, "a", "midi", "midi/a.mid", gain_db=-3.0)
+    old = versions.save_tracks(root, ["a"], "old take")["ref"]
+    _notes(root / "midi/a.mid", [72])
+    song = project.load_song(root)
+    song["tracks"]["a"]["gain_db"] = -12.0
+    project.save_song(root, song)
+    real, running = project.save_song, []
+
+    def halfway(*args, **kwargs):
+        running.append(subprocess.Popen(
+            [sys.executable, "-B", "-c", SNAPSHOT, str(Path(project.__file__).parent), str(root)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        try:
+            running[0].wait(timeout=5)  # it may only finish here if it does not wait for the restore
+        except subprocess.TimeoutExpired:
+            pass
+        return real(*args, **kwargs)
+
+    project.save_song = halfway
+    try:
+        versions.restore_scope(root, old, ["a"])
+    finally:
+        project.save_song = real
+    out, err = running[0].communicate(timeout=60)
+    assert running[0].returncode == 0, err
+    ref = out.strip()
+    show = lambda path: subprocess.run(["git", "-C", str(root), "show", f"{ref}:{path}"],
+                                       capture_output=True, check=True).stdout
+    assert show("midi/a.mid") == (root / "midi/a.mid").read_bytes(), "the snapshot holds the restored notes"
+    assert json.loads(show(versions.TRACK_SONG))["tracks"]["a"]["gain_db"] == -3.0, "and the restored fader"
+
+
+def restore_beside_a_sibling(root):
+    """A track that shared its origin with another when saved comes back beside it, never over it."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/a.mid", [60, 62])
+    for tid, gain in (("a", -3.0), ("b", -9.0)):
+        project.add_track(root, tid, "midi", "midi/a.mid", gain_db=gain)
+    song = project.load_song(root)
+    song["tracks"]["b"]["provenance"] = song["tracks"]["a"]["provenance"]
+    project.save_song(root, song)
+    saved = versions.save_tracks(root, ["a"], "the first")["ref"]
+    project.remove_track(root, "a")
+    kept = project.load_song(root)["tracks"]["b"]
+    done = versions.restore_scope(root, saved, ["a"])
+    assert done["restored"][0]["match"] == "added", done
+    tracks = project.load_song(root)["tracks"]
+    assert tracks["b"] == kept and tracks["a"]["gain_db"] == -3.0, tracks
+
+
+def restore_keeps_lock_checks_inside(root):
+    """A locked track whose name is a path is checked without writing outside the scratch folder."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/a.mid", [60])
+    project.add_track(root, "a", "midi", "midi/a.mid")
+    song = project.load_song(root)
+    track = dict(song["tracks"].pop("a"), id="../../escape", locked=True)
+    track["lock_sha256"] = project.compute_track_lock_sha256(root, track)
+    song["tracks"]["../../escape"] = track
+    project.save_song(root, song)
+    saved = versions.save_tracks(root, ["../../escape"], "locked")["ref"]
+    song["tracks"]["../../escape"]["locked"] = False
+    project.save_song(root, song)
+    versions.restore_scope(root, saved, ["../../escape"])
+    assert not (root / "escape").exists(), "the lock check wrote outside its folder"
+
+
+def panes_keep_the_song(root):
+    """What the current mix plays, how a name with a comma lists, and an unrelated file named like the manifest."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/a.mid", [60])
+    _notes(root / "midi/b.mid", [48])
+    for tid, source in (("bass, low", "midi/a.mid"), ("keys", "midi/b.mid")):
+        project.add_track(root, tid, "midi", source)
+    part = versions.prepare_pane(root, "current", ["keys"], "mix")
+    assert {lane["id"]: lane["match"] for lane in part["lanes"]} == {"keys": "same", "bass, low": "current"}, part
+    assert part["audio"] == versions.prepare_pane(root, "current", None, "mix")["audio"]
+    versions.save_tracks(root, ["bass, low"], "low")
+    listed = versions.list_snapshots(root)["snapshots"]
+    assert [i["tracks"] for i in listed if i["scope"] == "tracks"] == [["bass, low"]], listed
+    (root / "snapshot.json").write_text("{}", encoding="utf-8")
+    saved = versions.save(root, "with a file of that name")["commit"]
+    heard = versions.prepare_pane(root, saved, ["keys"], "solo")
+    assert [lane["id"] for lane in heard["lanes"]] == ["keys"], heard
+
+
+def restore_names_apart_in_any_case(root):
+    """Two recordings whose names differ only in case never restore onto one file name."""
+    project.init_song(root, bars=1)
+    for tid, name, level in (("one", "Loop", 0.2), ("two", "loop", 0.4)):
+        sf.write(root / f"takes/{name}.wav", np.full(4800, level), 48000, subtype="FLOAT")
+        project.add_track(root, tid, "stem", f"takes/{name}.wav")
+    saved = versions.save_tracks(root, ["one", "two"], "both")["ref"]
+    for name in ("Loop", "loop"):
+        sf.write(root / f"takes/{name}.wav", np.zeros(4800), 48000, subtype="FLOAT")
+    done = versions.restore_scope(root, saved, ["one", "two"])
+    places = [item["source"].casefold() for item in done["restored"]]
+    assert len(set(places)) == 2, done
+
+
+def pane_outside_file(root):
+    """A saved whole song is rendered again when a file it reads outside the song changes."""
+    project.init_song(root, bars=1)
+    tone = np.sin(np.arange(96000) * 0.06)
+    outside = root.parent / f"{root.name}-ref.wav"
+    sf.write(outside, 0.5 * tone, 48000, subtype="FLOAT")
+    sf.write(root / "stems/tone.wav", 0.2 * tone, 48000, subtype="FLOAT")
+    project.add_track(root, "tone", "stem", "stems/tone.wav")
+    song = project.load_song(root)
+    song["master"]["reference"] = {"path": str(outside), "match": ["rms"], "amount": 1.0}
+    project.save_song(root, song)
+    saved = versions.save(root, "with a reference")["commit"]
+    first = versions.prepare_pane(root, saved)["audio"]
+    sf.write(outside, 0.05 * tone, 48000, subtype="FLOAT")
+    assert versions.prepare_pane(root, saved)["audio"] != first
+
+
+def snapshot_listing(root):
+    """A scope line written as a comma list still reads, and a name cannot add lines of its own."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/a.mid", [60])
+    project.add_track(root, "a", "midi", "midi/a.mid")
+    versions.save_tracks(root, ["a"], "forged", name="x\nPaw-Scope: nope")
+    ref = project._git(root, "for-each-ref", "--format=%(refname)", versions.SNAPSHOT_REFS).stdout.strip()
+    old = project._git(root, "commit-tree", ref + "^{tree}", "-m", "old form\n\nPaw-Scope: a,b\nPaw-Revision: 1").stdout.strip()
+    project._git(root, "update-ref", versions.SNAPSHOT_REFS + "old", old)
+    scopes = sorted(i["tracks"] for i in versions.list_snapshots(root)["snapshots"] if i["scope"] == "tracks")
+    assert scopes == [["a"], ["a", "b"]], scopes
+
+
+def restore_keeps_a_newer_recording(root):
+    """A restored recording lands beside the newer one, which stays byte for byte, cache or no cache."""
+    project.init_song(root, bars=1)
+    take = root / "takes/voice.wav"
+    sf.write(take, np.sin(np.arange(48000) * 0.06), 48000)
+    project.add_track(root, "voice", "stem", "takes/voice.wav")
+    saved = versions.save(root, "First take")["commit"]
+    old = take.read_bytes()
+    sf.write(take, np.sin(np.arange(48000) * 0.09), 48000)
+    newer = take.read_bytes()
+    versions.restore_scope(root, saved, ["voice"])
+    now = root / project.load_song(root)["tracks"]["voice"]["source"]
+    assert now != take and now.read_bytes() == old and take.read_bytes() == newer
+    shutil.rmtree(root / ".paw_cache")
+    assert take.read_bytes() == newer
+
+
+def pane_of_a_selection(root):
+    """A recording another track has lost does not stop the selected tracks from being heard."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60])
+    project.add_track(root, "keys", "midi", "midi/keys.mid")
+    sf.write(root / "takes/gone.wav", np.zeros(4800), 48000)
+    project.add_track(root, "gone", "stem", "takes/gone.wav")
+    (root / "takes/gone.wav").unlink()
+    heard = versions.prepare_pane(root, "current", ["keys"])
+    assert [lane["id"] for lane in heard["lanes"]] == ["keys"] and not heard["partial"], heard
+
+
+def restore_twice(root):
+    """Restoring the same recording again adds no file, and a renamed track is still found."""
+    project.init_song(root, bars=1)
+    take = root / "takes/voice.wav"
+    sf.write(take, np.sin(np.arange(48000) * 0.06), 48000)
+    project.add_track(root, "Voice", "stem", "takes/voice.wav")
+    saved = versions.save_tracks(root, ["Voice"], "first")["ref"]
+    song = project.load_song(root)
+    song["tracks"] = {"Lead": dict(song["tracks"]["Voice"], id="Lead")}
+    project.save_song(root, song)
+    sf.write(take, np.sin(np.arange(48000) * 0.09), 48000)
+    versions.restore_scope(root=root, ref=saved, tracks=["Voice"])
+    after = sorted((root / "takes").rglob("*.wav"))
+    again = versions.restore_scope(root, saved, ["Voice"])
+    assert set(project.load_song(root)["tracks"]) == {"Lead"} and again["restored"][0]["track"] == "Lead", again
+    assert again["undo"] is False and sorted((root / "takes").rglob("*.wav")) == after, again
+
+
+def relocated_siblings(root):
+    """A track restored into a new file still counts as sharing its origin with the other."""
+    project.init_song(root, bars=1)
+    take = root / "takes/voice.wav"
+    sf.write(take, np.sin(np.arange(48000) * 0.06), 48000)
+    project.add_track(root, "A", "stem", "takes/voice.wav")
+    song = project.load_song(root)
+    song["tracks"]["B"] = dict(song["tracks"]["A"], id="B")
+    project.save_song(root, song)
+    first = versions.save_tracks(root, ["A"], "first")["ref"]
+    sf.write(take, np.sin(np.arange(48000) * 0.09), 48000)
+    versions.restore_scope(root, first, ["A"])
+    second = versions.save_tracks(root, ["A"], "second")["ref"]
+    song = project.load_song(root)
+    del song["tracks"]["A"]
+    project.save_song(root, song)
+    versions.restore_scope(root, second, ["A"])
+    tracks = project.load_song(root)["tracks"]
+    assert set(tracks) == {"A", "B"} and tracks["B"] == dict(song["tracks"]["B"]), tracks
+
+
+def numbered_beside_a_snapshot_name(root):
+    """A number given to avoid a clash is never one the snapshot uses itself."""
+    project.init_song(root, bars=1)
+    for index, name in enumerate(("Voice", "voice-2")):
+        sf.write(root / f"takes/{index}.wav", np.sin(np.arange(48000) * (0.06 + index / 100)), 48000)
+        project.add_track(root, name, "stem", f"takes/{index}.wav")
+    saved = versions.save_tracks(root, ["Voice", "voice-2"], "both")["ref"]
+    song = project.load_song(root)
+    song["tracks"] = {"voice": dict(song["tracks"]["Voice"], id="voice", source="takes/1.wav",
+                                    provenance={"origin": "other"})}
+    project.save_song(root, song)
+    versions.restore_scope(root, saved, ["Voice", "voice-2"])
+    once = project.load_song(root)["tracks"]
+    again = versions.restore_scope(root, saved, ["Voice", "voice-2"])
+    assert project.load_song(root)["tracks"] == once and again["undo"] is False, (once, again)
+
+
+def pane_over_a_lost_recording(root):
+    """A saved recording can be heard in the current mix while its working file is gone."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60])
+    project.add_track(root, "keys", "midi", "midi/keys.mid")
+    sf.write(root / "takes/voice.wav", 0.2 * np.sin(np.arange(48000) * 0.06), 48000)
+    project.add_track(root, "voice", "stem", "takes/voice.wav")
+    saved = versions.save_tracks(root, ["voice"], "first")["ref"]
+    (root / "takes/voice.wav").unlink()
+    heard = versions.prepare_pane(root, saved, None, "mix")
+    assert {lane["id"] for lane in heard["lanes"]} == {"keys", "voice"} and not heard["partial"], heard
+    song = project.load_song(root)
+    song["tracks"]["voice"]["source"] = str((root / "takes/voice.wav").resolve())
+    song["tracks"]["voice"].update(locked=True, lock_sha256="0" * 64)
+    project.save_song(root, song)
+    again = versions.prepare_pane(root, saved, None, "mix")
+    assert {lane["id"] for lane in again["lanes"]} == {"keys", "voice"} and not again["partial"], again
+    slow = versions.at_tempo(root, heard, heard["bpm"] / 2)
+    assert abs(len(slow["peaks"]) - len(heard["peaks"])) <= 1 and slow["audio"] != heard["audio"], slow
+
+
+def restore_undone_then_switch(root):
+    """The recording an undone restore left behind blocks no switch and is not removed."""
+    project.init_song(root, bars=1)
+    take = root / "takes/voice.wav"
+    sf.write(take, np.sin(np.arange(48000) * 0.06), 48000)
+    project.add_track(root, "voice", "stem", "takes/voice.wav")
+    saved = versions.save(root, "First take")["commit"]
+    sf.write(take, np.sin(np.arange(48000) * 0.09), 48000)
+    versions.save(root, "Second take")
+    versions.restore_scope(root, saved, ["voice"])
+    left = root / project.load_song(root)["tracks"]["voice"]["source"]
+    project.undo(root)
+    project.branch(root, "other")
+    project.checkout(root, "main")
+    assert left.is_file()
+    (root / "takes/loose.wav").write_bytes(b"mine")
+    try:
+        project.checkout(root, "other")
+    except RuntimeError:
+        return
+    raise AssertionError("switched over another untracked file")
+
+
+def restore_of_what_is_there(root):
+    """A restore that changes nothing offers no Undo."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60])
+    project.add_track(root, "keys", "midi", "midi/keys.mid")
+    saved = versions.save(root, "As it is")["commit"]
+    assert versions.restore_scope(root, saved, ["keys"])["undo"] is False
+    _notes(root / "midi/keys.mid", [72])
+    assert versions.restore_scope(root, saved, ["keys"])["undo"] is True
+
+
+def restore_over_a_protected_file(root):
+    """A restore never swaps away a MIDI file the caller may not write."""
+    project.init_song(root, bars=1)
+    _notes(root / "midi/keys.mid", [60])
+    project.add_track(root, "keys", "midi", "midi/keys.mid")
+    saved = versions.save(root, "As it is")["commit"]
+    _notes(root / "midi/keys.mid", [72])
+    target = (root / "midi/keys.mid").resolve()
+    before = target.read_bytes()
+    real = os.open
+
+    def denied(path, flags, *args, **kwargs):
+        # What Windows does for a write-deny ACL, and POSIX for another user's file.
+        if Path(path) == target and flags & os.O_WRONLY:
+            raise PermissionError(13, "Permission denied")
+        return real(path, flags, *args, **kwargs)
+
+    for mode, opener in ((0o444, real), (0o644, denied)):
+        target.chmod(mode)
+        os.open = opener
+        try:
+            versions.restore_scope(root, saved, ["keys"])
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("the protected file was swapped away")
+        finally:
+            os.open = real
+            target.chmod(0o644)
+        assert target.read_bytes() == before
 
 
 def restore_name_case(root):
@@ -555,17 +893,19 @@ def scoped(root):
     assert after["states"][-1]["label"] == "Restore bass from bass r1"
     project.undo(root)
     assert _content(root) == _content(before), "undo did not return the exact pre-restore song"
-    # A stem restore keeps the replaced audio for undo.
+    # A stem restore never writes over the recording: it comes back as a new file, and undo points back.
     loop_now = (root / "stems/loop.wav").read_bytes()
     sf.write(root / "stems/loop.wav", np.zeros((4800, 1)), 48000, subtype="FLOAT")
     project.record_state(root, "silence loop")
     silent = (root / "stems/loop.wav").read_bytes()
     versions.restore_scope(root, full_a["commit"], ["loop"])
-    assert (root / "stems/loop.wav").read_bytes() == loop_now and project.load_song(root)["tracks"]["loop"]["gain_db"] == -6
-    project.undo(root)
+    heard = lambda: (root / project.load_song(root)["tracks"]["loop"]["source"]).read_bytes()
+    assert heard() == loop_now and project.load_song(root)["tracks"]["loop"]["gain_db"] == -6
     assert (root / "stems/loop.wav").read_bytes() == silent
+    project.undo(root)
+    assert heard() == silent and project.load_song(root)["tracks"]["loop"]["source"] == "stems/loop.wav"
     project.redo(root)
-    assert (root / "stems/loop.wav").read_bytes() == loop_now
+    assert heard() == loop_now and (root / "stems/loop.wav").read_bytes() == silent
     # Locks and bad input fail before anything is written.
     project.lock_track(root, "keys")
     guarded = _session(root)
@@ -682,6 +1022,23 @@ if __name__ == "__main__":
         pane_dependencies(Path(tmp) / "pane-dependencies")
         restore_unjournaled_source(Path(tmp) / "restore-json")
         restore_name_case(Path(tmp) / "restore-case")
+        restore_of_what_is_there(Path(tmp) / "restore-noop")
+        restore_over_a_protected_file(Path(tmp) / "restore-protected")
+        restore_undone_then_switch(Path(tmp) / "restore-switch")
+        restore_twice(Path(tmp) / "restore-twice")
+        rewritten_midi_comes_back(Path(tmp) / "rewritten-midi")
+        relocated_siblings(Path(tmp) / "siblings")
+        numbered_beside_a_snapshot_name(Path(tmp) / "numbered")
+        pane_over_a_lost_recording(Path(tmp) / "pane-lost")
+        pane_of_a_selection(Path(tmp) / "pane-selection")
+        restore_keeps_a_newer_recording(Path(tmp) / "restore-newer")
+        snapshot_during_restore(Path(tmp) / "snapshot-during-restore")
+        restore_beside_a_sibling(Path(tmp) / "restore-sibling")
+        restore_keeps_lock_checks_inside(Path(tmp) / "restore-lock-path")
+        panes_keep_the_song(Path(tmp) / "panes")
+        restore_names_apart_in_any_case(Path(tmp) / "restore-any-case")
+        pane_outside_file(Path(tmp) / "pane-outside")
+        snapshot_listing(Path(tmp) / "listing")
         restore_shared_source(Path(tmp) / "restore-shared")
         restore_missing_source(Path(tmp) / "restore-missing")
         engine_change(Path(tmp) / "engine-change")

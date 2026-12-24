@@ -68,6 +68,48 @@ class LoopTailTests(SongCase):
                 self.assertEqual(out[0, 0], 0)
                 self.assertAlmostEqual(out[200, 0], .25 if early else 0, places=6)
 
+    def test_guitar_clip_trimmed_far_into_its_job_still_sounds(self):
+        import numpy as np
+        import soundfile as sf
+
+        song = project.default_song("guitar", bars=2)
+        song["master"].update(ceiling_db=None, tail_pad_s=0)
+        song["loop"] = dict(enabled=True, start_bar=0, end_bar=1, tail_wrap_s=2)
+        song["tracks"] = {"lead": dict(id="lead", kind="midi", source="lead.json", engine=dict(type="guitar"),
+                                       clips=[dict(start_bar=0, trim_start_s=5.0)])}
+
+        def print_lead(notes, folder):
+            audio = np.zeros((8 * daw.S, 2), dtype="float32")
+            for start, *_ in notes:
+                audio[round(start * daw.S)] = .5
+            return {"Stack": audio}
+
+        notes = [[5.2, 72, .25, 100, 48, 0]]
+        (self.root / "lead.json").write_text(json.dumps(dict(notes=notes)), encoding="utf-8")
+        project.save_song(self.root, song)
+        with patch("guitar.print_lead", print_lead):
+            out, _ = sf.read(self.render(use_cache=False)["master_wav"])
+        self.assertAlmostEqual(out[round(.2 * daw.S), 0], .5, places=6)
+
+    def test_a_guitar_clip_fades_at_its_own_end_not_at_the_loop_end(self):
+        import numpy as np
+        import soundfile as sf
+
+        song = project.default_song("guitar", bars=2)
+        song["master"].update(ceiling_db=None, tail_pad_s=0)
+        song["loop"] = dict(enabled=True, start_bar=0, end_bar=1, tail_wrap_s=0)
+        song["tracks"] = {"lead": dict(id="lead", kind="midi", source="lead.json", engine=dict(type="guitar"),
+                                       clips=[dict(start_bar=0, fade_out_s=1.0)])}
+
+        def print_lead(notes, folder):
+            return {"Stack": np.full((8 * daw.S, 2), .5, dtype="float32")}
+
+        (self.root / "lead.json").write_text(json.dumps(dict(notes=[[0.0, 72, .25, 100, 48, 0]])), encoding="utf-8")
+        project.save_song(self.root, song)
+        with patch("guitar.print_lead", print_lead):
+            out, _ = sf.read(self.render(use_cache=False)["master_wav"])
+        self.assertAlmostEqual(out[round(1.9 * daw.S), 0], .5, places=6)
+
     def test_audio_stem_tail_wraps_onto_loop_start(self):
         import numpy as np
         import soundfile as sf

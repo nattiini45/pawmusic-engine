@@ -347,8 +347,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "executable" in refused.message, refused.message
         recorder = probe_dir / "record.py"
         recorder.write_text(
-            "import sys\nfrom pathlib import Path\n"
-            "Path(sys.argv[0]).with_suffix('.argv').write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n",
+            "import json, sys\nfrom pathlib import Path\n"
+            "Path(sys.argv[0]).with_suffix('.argv').write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
             encoding="utf-8",
         )
         template = '"' + sys.executable + '" "' + str(recorder) + '" --input {input} --output {output} --prompt {prompt}'
@@ -356,13 +356,19 @@ with tempfile.TemporaryDirectory() as tmp:
             ai_master._run_command(template, source, target, payload, work)
             recorded = recorder.with_suffix(".argv").read_text(encoding="utf-8")
             assert payload not in recorded, recorded
-            prompt_arg = recorded.split("--prompt")[1].split()[0]
+            received = json.loads(recorded)
+            prompt_arg = received[received.index("--prompt") + 1]
             assert Path(prompt_arg).read_text(encoding="utf-8") == payload
-        for char in ("&", "|", "<", ">", "^", "%", '"', "'", "`", "\n", "\r", ";", "$", "(", ")", "!", "{", "}"):
+        for char in ("\n", "\r"):
             folder = probe_dir / ("song" + char + "folder")
             unsafe = _expect_raises(ai_master.AiMasterError, ai_master._run_command, template, folder / "in.wav", folder / "out.wav", "p", work)
             assert unsafe.code == "ai_unconfigured", unsafe.code
-            assert repr(char) in unsafe.message, unsafe.message
+            assert "single line" in unsafe.message, unsafe.message
+        for name in ("Rock & Roll", "Don't Stop (live) $1!"):
+            folder = probe_dir / name
+            ai_master._run_command(template, folder / "in.wav", folder / "out.wav", "p", work)
+            received = json.loads(recorder.with_suffix(".argv").read_text(encoding="utf-8"))
+            assert received[1] == str(folder / "in.wav") and received[3] == str(folder / "out.wav"), received
         assert not (probe_dir / "PWNED_MARKER").exists()
 
         recorder.write_text(
