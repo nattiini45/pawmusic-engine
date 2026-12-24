@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import io
 import json
 import math
 import os
 import re
 import stat
-import time
+import sys
 from dataclasses import dataclass, asdict, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -225,8 +226,6 @@ def _tempo_from_bpm(bpm: float) -> int:
     return _checked_tempo(mido.bpm2tempo(bpm))
 
 
-_REPLACE_ATTEMPTS = 5
-_REPLACE_PAUSE_S = 0.1
 _REPLACE_MESSAGE = {
     "open": "the file is open in another program. Close it and try again; "
             "the previous file was left untouched.",
@@ -239,13 +238,13 @@ _REPLACE_MESSAGE = {
 }
 
 
-def _windows_delete_access(target: Path) -> str | None:
-    """Ask Windows whether DELETE on target is blocked by another handle or by rights.
+def _windows_access(target: Path) -> str | None:
+    """Ask Windows whether writing is blocked by another handle or by rights.
 
-    os.access on Windows reads the file attributes and ignores the DACL, so a deny-DELETE
-    ACE looks exactly like an open handle. Opening the target with DELETE access tells the
-    two apart: ERROR_SHARING_VIOLATION means another program holds it, ERROR_ACCESS_DENIED
-    means the rights are missing. Returns None when the question cannot be answered.
+    os.access on Windows reads the file attributes and ignores the DACL, so a deny ACE
+    looks exactly like an open handle. Opening the target for writing tells the two apart:
+    ERROR_SHARING_VIOLATION means another program holds it, ERROR_ACCESS_DENIED means the
+    rights are missing. Returns None when the question cannot be answered.
     """
     if os.name != "nt":
         return None
@@ -261,7 +260,8 @@ def _windows_delete_access(target: Path) -> str | None:
         ]
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel32.CreateFileW(
-            str(target), 0x00010000, 0x00000001 | 0x00000002 | 0x00000004,
+            str(target), 0x40000000,  # GENERIC_WRITE
+            0x00000001 | 0x00000002 | 0x00000004,
             None, 3, 0x02000000, None,
         )
     except (ImportError, OSError, AttributeError, ValueError):
@@ -278,7 +278,7 @@ def _windows_delete_access(target: Path) -> str | None:
 
 
 def _replace_blocker(target: Path) -> str:
-    """Why a swap onto target failed: directory, read-only, permission, open or unknown."""
+    """Why target could not be written: directory, read-only, permission, open or unknown."""
     try:
         info = os.stat(target)
     except OSError:
@@ -292,46 +292,26 @@ def _replace_blocker(target: Path) -> str:
         return "read-only"
     if not os.access(target, os.W_OK):
         return "permission"
-    return _windows_delete_access(target) or "open"
+    return _windows_access(target) or "open"
 
 
-def _atomic_replace(tmp: Path, target: Path) -> None:
-    """Swap a finished temp file in.
-
-    Only an open handle is worth retrying: a read-only file, a missing permission or a
-    directory target cannot be fixed by waiting, so they fail at once with their own
-    message. There is no non-atomic fallback: an interrupted write must never be able to
-    destroy the file that was already there.
-    """
+def refuse_unwritable(target: Path, existing: os.stat_result) -> None:
+    """Swapping a new file in gets around the permissions that writing in place respects, so ask first."""
+    if stat.S_ISDIR(existing.st_mode):
+        raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['directory']}")
+    readonly_attribute = getattr(existing, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_READONLY", 0
+    )
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    if readonly_attribute or not existing.st_mode & write_bits:
+        raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['read-only']}")
     try:
-        existing = os.stat(target)
-    except OSError:
-        existing = None
-    if existing is not None:
-        if stat.S_ISDIR(existing.st_mode):
-            raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['directory']}")
-        readonly_attribute = getattr(existing, "st_file_attributes", 0) & getattr(
-            stat, "FILE_ATTRIBUTE_READONLY", 0
-        )
-        write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
-        if readonly_attribute or not existing.st_mode & write_bits:
-            raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['read-only']}")
-        # os.replace creates a new directory entry, so without this the atomic write
-        # silently widens a file the caller had deliberately tightened.
-        os.chmod(tmp, stat.S_IMODE(existing.st_mode))
-    last: OSError | None = None
-    reason = "unknown"
-    for attempt in range(_REPLACE_ATTEMPTS):
-        try:
-            os.replace(tmp, target)
+        os.close(os.open(target, os.O_WRONLY))
+    except PermissionError:
+        # Windows says the same of a file another program holds, which the write itself reports.
+        if _windows_access(target) == "open":
             return
-        except PermissionError as exc:
-            last = exc
-            reason = _replace_blocker(target)
-            if reason != "open" or attempt + 1 >= _REPLACE_ATTEMPTS:
-                break
-            time.sleep(_REPLACE_PAUSE_S)
-    raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE[reason]}") from last
+        raise PermissionError(f"Cannot replace {target}: {_REPLACE_MESSAGE['permission']}") from None
 
 
 def write_midi(doc: MidiDocument, out_path: Path) -> Path:
@@ -424,32 +404,64 @@ def write_midi(doc: MidiDocument, out_path: Path) -> Path:
         tr.append(mido.MetaMessage("end_of_track", time=0))
 
     guard_output(out_path)
-    _save_atomic(out_path, lambda path: mid.save(str(path)))
+    _save_midi(out_path, mid)
     return out_path
 
 
-def _save_atomic(out_path: Path, write) -> None:
-    """Write beside the target and swap it in, so an interrupted write cannot destroy the old file.
+def _save_midi(out_path: Path, mid: mido.MidiFile) -> None:
+    """Encode the whole file first, so a song that cannot be encoded leaves the old one as it was."""
 
-    A link is followed to its target; a pipe or device cannot be swapped and is written directly.
+    def encode() -> bytes:
+        encoded = io.BytesIO()
+        mid.save(file=encoded)
+        return encoded.getvalue()
+
+    _save_file(out_path, encode)
+
+
+def _save_file(out_path: Path, encode) -> None:
+    """Write a MIDI or JSON file from the bytes encode() returns.
+
+    An existing file is written where it is, as the public engine does, so it keeps who may use it; an
+    interrupted write can cut it short. It is opened before encoding, without cutting it off, and
+    written through that handle, so another file put under the name meanwhile is left as it is. A name
+    with no file behind it is only ever created.
     """
-    if out_path.exists() and not (out_path.is_file() or out_path.is_dir()):
-        write(out_path)
-        return
-    target = Path(os.path.realpath(out_path)) if out_path.is_symlink() else out_path
-    tmp = target.with_name(f".{target.name}.{os.urandom(4).hex()}.tmp")
+
+    def cannot_replace() -> PermissionError:
+        return PermissionError(f"Cannot replace {out_path}: {_REPLACE_MESSAGE[_replace_blocker(out_path)]}")
+
     try:
-        write(tmp)
-        _atomic_replace(tmp, target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+        fd = os.open(out_path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        # Through a link that leads nowhere yet, the file it names is the one created.
+        link = out_path.is_symlink()
+        target = Path(os.path.realpath(out_path)) if link else out_path
+        data = encode()
+        if link and Path(os.path.realpath(out_path)) != target:
+            raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
+        with target.open("xb") as out:
+            if link and not os.path.samestat(os.stat(out_path), os.fstat(out.fileno())):
+                raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
+            out.write(data)
+        return
+    except (PermissionError, IsADirectoryError) as exc:
+        raise cannot_replace() from exc
+    try:
+        with os.fdopen(fd, "wb") as out:
+            data = encode()
+            opened = os.fstat(out.fileno())
+            if stat.S_ISREG(opened.st_mode):
+                if not os.path.samestat(os.stat(out_path), opened):
+                    raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
+                out.truncate()
+            out.write(data)
+    except PermissionError as exc:
+        raise cannot_replace() from exc
 
 
 # Work bounds for the meter map: the events scanned here, and the bars built from them
-# (see _MAX_BAR_GRID). A cap on distinct segments measured the input rather than the cost
-# and refused a legitimate 1,200-bar changing-meter piece; the scan is the work that stalls
-# a read, and it is proportional to the events, not to the segments they collapse into.
+# (see _MAX_BAR_GRID). They bound the work of a read, not the number of distinct segments.
 _MAX_METER_EVENTS = 50_000
 
 
@@ -593,7 +605,9 @@ def _checked(name: str, value: Any, low: int, high: int) -> int:
     """Return an int inside the range, or raise ValueError naming the field."""
     try:
         ivalue = int(value)
-    except (TypeError, ValueError):
+        if isinstance(value, bool) or (isinstance(value, float) and value != ivalue):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{name} must be an integer, got {value!r}") from None
     if not low <= ivalue <= high:
         raise ValueError(f"{name} must be in {low}..{high}, got {ivalue}")
@@ -614,7 +628,7 @@ def from_json(payload: dict[str, Any], out_path: Path, bpm: float | None = None,
     raw_ts = payload.get("time_signature", [4, 4])
     try:
         num = _checked("time_signature numerator", raw_ts[0], 1, 255)
-        den = _checked("time_signature denominator", raw_ts[1], 1, 255)
+        den = _checked("time_signature denominator", raw_ts[1], 1, 1 << 255)  # a MIDI file stores the exponent
     except (IndexError, KeyError, TypeError):
         raise ValueError(f"time_signature must be [numerator, denominator], got {raw_ts!r}") from None
     if den & (den - 1):
@@ -630,18 +644,19 @@ def from_json(payload: dict[str, Any], out_path: Path, bpm: float | None = None,
         else:
             raise ValueError(f"tempo_map entries must be [position, bpm], got {entry!r}")
         if entry_bpm is None:
-            continue
+            raise ValueError(f"tempo_map entry has no bpm: {entry!r}")
         at = float(at)
         if not 0 <= at < float("inf"):
             raise ValueError(f"tempo_map positions must be zero or later, got {at!r}")
         if not 0 < float(entry_bpm) < float("inf"):
             raise ValueError(f"tempo_map bpm must be a positive number, got {entry_bpm!r}")
         changes.append((at, float(entry_bpm)))
+    changes.sort(key=lambda item: item[0])  # of two changes on one tick, the later one wins
 
     # Positions given in seconds become beats at the tempo in force over each stretch.
     marks = [(0.0, 0.0, use_bpm)]
     if unit == "seconds":
-        for at, tempo in sorted(changes, key=lambda item: item[0]):
+        for at, tempo in changes:
             since, beat, rate = marks[-1]
             marks.append((at, beat + (at - since) * rate / 60.0, tempo))
 
@@ -780,7 +795,7 @@ def transpose_midi(
                 msg.note = active[key].pop(0)
     guard_output(out_path)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    _save_atomic(out_path, lambda path: mid.save(str(path)))
+    _save_midi(Path(out_path), mid)
     return out_path
 
 
@@ -848,6 +863,8 @@ def _on_first_track(carried: list[ControlEvent], inside: list[ControlEvent], not
 _SELECTORS = {101: ("rpn", 0), 100: ("rpn", 1), 99: ("nrpn", 0), 98: ("nrpn", 1)}
 _DATA_ENTRY = (6, 38)
 _DATA_STEPS = (96, 97)
+# Messages that do something once rather than set a state. A slice never sends one again.
+_MOMENTARY = (*_DATA_ENTRY, *_DATA_STEPS, 120, 123)
 
 
 class _Parameters:
@@ -856,7 +873,8 @@ class _Parameters:
     def __init__(self) -> None:
         self.selected: dict[str, list[ControlEvent | None]] = {"rpn": [None, None], "nrpn": [None, None]}
         self.active: str | None = None
-        self.values: dict[tuple, tuple[list[ControlEvent], list[ControlEvent]]] = {}
+        # For each parameter: its selectors, its data messages and whether one of them is a step.
+        self.values: dict[tuple, tuple[list[ControlEvent], list[ControlEvent], bool]] = {}
 
     def take(self, c: ControlEvent) -> bool:
         """Follow one control change. True when it is accounted for here."""
@@ -864,38 +882,78 @@ class _Parameters:
             self.active, half = _SELECTORS[c.control]
             self.selected[self.active][half] = c
             return True
-        if c.control == 121 and self.active:  # Reset All Controllers selects no parameter
-            self.selected[self.active] = [
-                replace(c, control=control, value=127) for control, (kind, _) in _SELECTORS.items()
-                if kind == self.active
-            ]
+        if c.control == 121:  # Reset All Controllers selects no parameter
+            for control, (kind, half) in _SELECTORS.items():
+                self.selected[kind][half] = replace(c, control=control, value=127)
         if c.control not in _DATA_ENTRY + _DATA_STEPS or not self.active:
             return False
         halves = self.selected[self.active]
-        number = tuple(None if half is None else half.value for half in halves)
+        number = tuple(127 if half is None else half.value for half in halves)
         if number != (127, 127):
             key = (self.active, *number)
-            _selectors, data = self.values.pop(key, ([], []))
-            if c.control in _DATA_ENTRY and not any(e.control in _DATA_STEPS for e in data):
+            _selectors, data, stepped = self.values.pop(key, ([], [], False))
+            if c.control in _DATA_ENTRY and not stepped:
                 data = [e for e in data if e.control != c.control]
-            self.values[key] = ([half for half in halves if half], [*data, c])
+            data.append(c)
+            self.values[key] = ([half for half in halves if half], data, stepped or c.control in _DATA_STEPS)
         return True
 
-    def restore(self) -> list[ControlEvent]:
-        """The messages that set every parameter again and leave the same one selected."""
+    def selector_bytes(self) -> list[int]:
+        return [127 if half is None else half.value for halves in self.selected.values() for half in halves]
+
+    def step_only(self, stepped: set) -> dict[tuple, None]:
+        """Stepped parameters with no coarse value (CC 6) here, so what they hold is unknown."""
+        return {key: None for key, (_, data, _) in self.values.items()
+                if key in stepped and all(e.control != _DATA_ENTRY[0] for e in data)}
+
+    def restore(self, stepped: set = frozenset(), before: list = ()) -> list[ControlEvent]:
+        """Set the parameters again, without ``step_only`` ones, and select as the source does unless it has one.
+
+        ``before`` is what the receiver gets ahead of these messages.
+        """
+        left = self.step_only(stepped)
+        now = _Parameters()  # the receiver as these messages reach it
+        for c in before:
+            now.take(c)
         out: list[ControlEvent] = []
-        last: list[tuple] = []
-        for selectors, data in self.values.values():
-            out += [*selectors, *data]
-            last = [(e.control, e.value) for e in selectors]
-        if self.active:
-            selection = [half for half in self.selected[self.active] if half]
-            if [(e.control, e.value) for e in selection] != last:
-                out += selection
+        for key, (selectors, data, _) in self.values.items():
+            if key in left:
+                continue
+            for c in [*selectors, *data]:
+                now.take(c)
+                out.append(c)
+        number = self.active and tuple(127 if half is None else half.value for half in self.selected[self.active])
+        if number and (self.active, *number) in left:
+            # What it holds is unknown, so leave nothing selected, as before the slice carried anything.
+            out += [replace(have, value=127) for halves in now.selected.values() for have in halves
+                    if have and have.value != 127]
+        elif now.selector_bytes() != self.selector_bytes() or self.active not in (None, now.active):
+            for kind in sorted(self.selected, key=lambda kind: kind == self.active):  # the active pair last
+                for want, have in zip(self.selected[kind], now.selected[kind]):
+                    if want and (kind == self.active or want.value != (127 if have is None else have.value)):
+                        out.append(want)
         return [_copy_control(e, 0.0) for e in out]
 
 
-def _slice_doc(doc: MidiDocument, from_bar: float, to_bar: float, bpb: float) -> MidiDocument:
+def _stepped(controls: list[ControlEvent]) -> dict[int, set[tuple]]:
+    """The parameters of each channel that the file steps (CC 96/97) anywhere."""
+    followed: dict[int, _Parameters] = {}
+    for c in sorted(controls, key=lambda item: item.beat):
+        if c.kind == "control_change":
+            followed.setdefault(c.channel, _Parameters()).take(c)
+    return {number: {key for key, (_, _, stepped) in channel.values.items() if stepped}
+            for number, channel in followed.items()}
+
+
+def _warn_left(left: set[tuple]) -> None:
+    for channel, kind, msb, lsb in sorted(left, key=str):
+        print(f"Warning: channel {channel}: {kind.upper()} {msb},{lsb} is stepped (CC 96/97) with "
+              "no coarse value (CC 6), so it may start at a different value in the slice", file=sys.stderr)
+
+
+def _slice_doc(
+    doc: MidiDocument, from_bar: float, to_bar: float, bpb: float, left: set[tuple], carry: bool = True,
+) -> MidiDocument:
     s_b = from_bar * bpb
     e_b = to_bar * bpb
     if e_b <= s_b:
@@ -917,7 +975,11 @@ def _slice_doc(doc: MidiDocument, from_bar: float, to_bar: float, bpb: float) ->
     parameters: dict[int, _Parameters] = {}
     for c in sorted(doc.controls, key=lambda item: item.beat):
         if c.beat < s_b:
-            if c.kind == "control_change" and parameters.setdefault(c.channel, _Parameters()).take(c):
+            if not carry:
+                continue
+            if c.kind == "control_change" and (
+                parameters.setdefault(c.channel, _Parameters()).take(c) or c.control in _MOMENTARY
+            ):
                 continue
             key = (c.kind, c.channel, c.control)
             carried.pop(key, None)
@@ -927,7 +989,10 @@ def _slice_doc(doc: MidiDocument, from_bar: float, to_bar: float, bpb: float) ->
         elif c.beat < e_b:
             inside.append(_copy_control(c, c.beat - s_b))
     state = _order_bank_selects(list(carried.values()), latched)
-    state += [event for channel in parameters.values() for event in channel.restore()]
+    stepped = _stepped(doc.controls)
+    for number, channel in parameters.items():
+        state += channel.restore(stepped.get(number, set()), [c for c in state if c.channel == number])
+        left.update((number, *key) for key in channel.step_only(stepped.get(number, set())))
     controls = _on_first_track(state, inside, notes) + inside
     return MidiDocument(
         doc.ticks_per_beat,
@@ -950,7 +1015,10 @@ def slice_midi(
     if time_sig:
         doc.time_signature = time_sig
     bpb = beats_per_bar(doc.time_signature)
-    return write_midi(_slice_doc(doc, from_bar, to_bar, bpb), out_path)
+    left: set[tuple] = set()
+    path = write_midi(_slice_doc(doc, from_bar, to_bar, bpb, left), out_path)
+    _warn_left(left)
+    return path
 
 
 def rearrange_midi(
@@ -972,7 +1040,8 @@ def rearrange_midi(
         if name not in sections:
             raise KeyError(f"Unknown section '{name}'; available: {sorted(sections)}")
         a, b = sections[name]
-        part = _slice_doc(doc, a, b, bpb)
+        # Only a single slice brings settings along; a section here is copied with its own messages.
+        part = _slice_doc(doc, a, b, bpb, set(), carry=False)
         for n in part.notes:
             out_notes.append(Note(cursor_beat + n.start_beat, n.dur_beat, n.pitch, n.velocity, n.channel, n.track))
         for c in part.controls:
@@ -1251,16 +1320,33 @@ _MAX_ABC_ENDINGS = 8
 _MAX_ABC_EXPANDED = 400_000
 
 
+# An ending label may stand without a bar line before it.
+_LOOSE_VOLTA_RE = re.compile(r"\[(?=\d)")
+
+
 def _split_abc_bars(body: str) -> list[tuple[str, str]]:
-    """Split a voice body into (bar text, the bar line that precedes it)."""
+    """Split a voice body into (bar text, the bar line that precedes it).
+
+    An ending label with no bar line starts a part of its own, preceded by a space:
+    it is not a bar line, so accidentals carry across it.
+    """
     bars: list[tuple[str, str]] = []
     delim = ""
     pos = 0
+
+    def add(text: str, lead: str) -> None:
+        cuts = [m.start() for m in _LOOSE_VOLTA_RE.finditer(text)]
+        if lead:
+            first = len(text) - len(text.lstrip())  # one right after its bar line stays with it
+            cuts = [cut for cut in cuts if cut > first]
+        for index, (start, end) in enumerate(zip([0, *cuts], [*cuts, len(text)])):
+            bars.append((text[start:end], " " if index else lead))
+
     for m in _BAR_DELIMS.finditer(body):
-        bars.append((body[pos : m.start()], delim))
+        add(body[pos : m.start()], delim)
         delim = m.group(0)
         pos = m.end()
-    bars.append((body[pos:], delim))
+    add(body[pos:], delim)
     return bars
 
 
@@ -1276,8 +1362,12 @@ def _ending_passes(label: str) -> frozenset[int]:
     return frozenset(passes)
 
 
-def _expand_abc_repeats(body: str) -> str:
-    """Expand |: ... :| repeats, playing each numbered ending on its own pass."""
+def _expand_abc_repeats(body: str, endings_apply: bool = True) -> str:
+    """Expand |: ... :| repeats, playing each numbered ending on its own pass.
+
+    No written bar is ever left out: where the ending numbers do not fit their repeats,
+    every bar plays on every pass, as if it carried no number.
+    """
     parsed: list[tuple[str, str, frozenset[int] | None]] = []
     endings: list[int] = []
     for text, delim in _split_abc_bars(body):
@@ -1287,7 +1377,7 @@ def _expand_abc_repeats(body: str) -> str:
             text = text[m.end() :]
         if ending is not None:
             endings.extend(ending)
-        parsed.append((text, delim, ending))
+        parsed.append((text, delim, ending if endings_apply else None))
 
     if endings and max(endings) > _MAX_ABC_ENDINGS:
         raise ValueError(
@@ -1339,6 +1429,7 @@ def _expand_abc_repeats(body: str) -> str:
     passes = passes_from(0) if has_repeat else 1
     pass_no = 1
     ending: frozenset[int] | None = None
+    played: set[int] = set()
     i = 0
     while i < len(parsed):
         text, delim, own = parsed[i]
@@ -1361,6 +1452,8 @@ def _expand_abc_repeats(body: str) -> str:
             closing = pass_no >= passes and not (own and chain[i] > max(own))
         if own is not None:
             ending = own
+        elif closing:
+            ending = None  # the last ":|" closes the section: what follows belongs to no ending
         if not has_repeat or ending is None or pass_no in ending:
             piece = delim + text
             size += len(piece)
@@ -1370,6 +1463,7 @@ def _expand_abc_repeats(body: str) -> str:
                     "shorten the tune or remove repeats"
                 )
             out.append(piece)
+            played.add(i)
         if closing:
             after = double_after[i]
             repeat_start = i if own is None else i + 1 if after is None else after
@@ -1377,6 +1471,8 @@ def _expand_abc_repeats(body: str) -> str:
             ending = None
             passes = passes_from(repeat_start)
         i += 1
+    if any(text.strip() and i not in played for i, (text, _delim, _own) in enumerate(parsed)):
+        return _expand_abc_repeats(body, endings_apply=False)
     return "".join(out)
 
 
@@ -1442,7 +1538,8 @@ def abc_to_midi(abc_text: str, out_path: Path) -> Path:
     )
 
     for v_idx, v_name in enumerate(voice_names):
-        body = _expand_abc_repeats(" ".join(voices[v_name]))
+        # Quoted text is never played, and a bar line or number inside it means nothing.
+        body = _expand_abc_repeats(re.sub(r'"[^"]*(?:"|$)', "", " ".join(voices[v_name])))
         beat = 0.0
         bar_acc: dict[tuple[str, int], int] = {}
         tied: dict[int, Note] = {}
@@ -1456,10 +1553,6 @@ def abc_to_midi(abc_text: str, out_path: Path) -> Path:
             ch = body[pos]
             if ch.isspace():
                 pos += 1
-                continue
-            if ch == '"':
-                end_q = body.find('"', pos + 1)
-                pos = (end_q + 1) if end_q != -1 else len(body)
                 continue
             m = token_re.match(body, pos)
             if not m:
@@ -1680,8 +1773,11 @@ def main(argv: list[str] | None = None) -> int:
         print(out)
     elif args.cmd == "to-json":
         guard_output(args.output)
-        data = to_json_dict(args.input)
-        _save_atomic(args.output, lambda path: path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8"))
+        def encode() -> bytes:
+            text = json.dumps(to_json_dict(args.input), indent=2) + "\n"
+            return text.replace("\n", os.linesep).encode("utf-8")  # as a text file is written
+
+        _save_file(args.output, encode)
         print(args.output)
     elif args.cmd == "transpose":
         out = transpose_midi(

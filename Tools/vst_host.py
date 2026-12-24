@@ -20,9 +20,10 @@ Named parameters do not hold most of a synth's sound: patches, wavetables,
 modulation and samples live in the plug-in's own state. A VST3 track keeps that
 state as engine["state"] (.vstpreset bytes, checksum and VST3 class id; see
 plugin_paths.py). Every render loads the state first, then the named params on
-top, in the isolated child and in-process alike. An unknown param name, a
-damaged or altered state, or a state saved by a different plug-in fails the
-track with a named error before the plug-in renders.
+top, in the isolated child and in-process alike. A damaged or altered state, or
+a state saved by a different plug-in, fails the track with a named error before
+the plug-in renders. An unknown param name is ignored with a warning that names
+it, except by capture, which refuses it.
 
 Capture a sound into a track (runs the plug-in in an isolated child):
 
@@ -54,8 +55,10 @@ import tempfile
 import plugin_paths
 import time
 import warnings
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 import soundfile as sf
@@ -91,8 +94,29 @@ def _describe(plugin: Any) -> dict[str, str]:
     }
 
 
-def apply_params(plugin: Any, params: dict[str, Any] | None) -> None:
-    """Set named parameters, refusing names the plug-in does not have."""
+_NOTES: ContextVar[list[str] | None] = ContextVar("pawmusic_vst_notes", default=None)
+
+
+@contextmanager
+def collect_notes() -> Iterator[list[str]]:
+    """Gather the warnings given while plug-ins load, so a render can repeat them."""
+    notes: list[str] = []
+    token = _NOTES.set(notes)
+    try:
+        yield notes
+    finally:
+        _NOTES.reset(token)
+
+
+def _note(message: str) -> None:
+    print(f"Warning: {message}", file=sys.stderr)
+    notes = _NOTES.get()
+    if notes is not None and message not in notes:
+        notes.append(message)
+
+
+def apply_params(plugin: Any, params: dict[str, Any] | None, *, strict: bool = False) -> None:
+    """Set named parameters. A name the plug-in does not have has no effect: warn, or refuse if strict."""
     params = dict(params or {})
     known = getattr(plugin, "parameters", None)
     if isinstance(known, dict):
@@ -102,10 +126,11 @@ def apply_params(plugin: Any, params: dict[str, Any] | None) -> None:
 
             close = sorted({m for key in unknown for m in difflib.get_close_matches(key, list(known), n=3)})
             sample = ", ".join(close or sorted(known)[:12]) or "none"
-            raise PluginStateError(
-                f"Unknown parameter(s) for {getattr(plugin, 'name', 'the plug-in')}: {', '.join(unknown)}. "
-                f"{'Did you mean' if close else 'Known names include'}: {sample}"
-            )
+            message = (f"Unknown parameter(s) for {getattr(plugin, 'name', 'the plug-in')}: {', '.join(unknown)}. "
+                       f"{'Did you mean' if close else 'Known names include'}: {sample}")
+            if strict:
+                raise PluginStateError(message)
+            _note(f"{message}. Ignored.")
     for key, value in params.items():
         setattr(plugin, key, value)
 
@@ -129,14 +154,14 @@ def apply_state(plugin: Any, engine: dict[str, Any]) -> None:
         raise PluginStateError(f"{getattr(plugin, 'name', 'The plug-in')} refused its saved sound: {exc}") from None
 
 
-def load_configured(engine: dict[str, Any]) -> Any:
+def load_configured(engine: dict[str, Any], *, strict: bool = False) -> Any:
     """Load a track's trusted VST3, restore its saved sound, then apply its named params."""
     import pedalboard
 
     engine = plugin_paths.checked_engine(engine)
     plugin = pedalboard.load_plugin(str(engine["path"]))
     apply_state(plugin, engine)
-    apply_params(plugin, engine.get("params"))
+    apply_params(plugin, engine.get("params"), strict=strict)
     return plugin
 
 
@@ -233,7 +258,10 @@ def child_main(argv: list[str]) -> int:
             return _check_params_child(request)
         if request.get("mode") != "vst3":
             raise ValueError(f"Unsupported host request mode {request.get('mode')!r}")
-        raw = _render_plugin(request)
+        with collect_notes() as notes:
+            raw = _render_plugin(request)
+        if notes:
+            Path(request["notes"]).write_text(json.dumps(notes), encoding="utf-8")
     except PluginStateError as exc:
         if request.get("error"):
             Path(request["error"]).write_text(str(exc), encoding="utf-8")
@@ -245,7 +273,7 @@ def child_main(argv: list[str]) -> int:
 
 def _capture_child(request: dict[str, Any]) -> int:
     """Child side of capture: start from the track's sound, change it, write the new .vstpreset."""
-    plugin = load_configured(request["engine"])
+    plugin = load_configured(request["engine"], strict=True)
     preset = request.get("preset")
     if preset:
         data = Path(preset).read_bytes()
@@ -337,6 +365,10 @@ def _run_child(tmp_path: Path, payload: dict[str, Any], timeout_s: float) -> Non
         if tail:
             detail += f": {tail}"
         raise VstHostError(f"VST host failed{detail}")
+    said = tmp_path / "notes.json"
+    if said.is_file():
+        for message in json.loads(said.read_text(encoding="utf-8")):
+            _note(message)
 
 
 def run_vst3_track(
@@ -377,6 +409,7 @@ def run_vst3_track(
             "buffer_size": BLOCK,
             "output": str(target),
             "error": str(tmp_path / "error.txt"),
+            "notes": str(tmp_path / "notes.json"),
         }
         _run_child(tmp_path, payload, timeout_s)
         try:
@@ -451,6 +484,11 @@ def capture_sound(
     finally:
         _remove_tree(tmp_path)
     plugin_paths.state_bytes({"state": state})
+    # What earlier captures folded in stays, so forgetting the sound restores it too.
+    saved = engine.get("state")
+    earlier = saved.get("params") if isinstance(saved, dict) else None
+    if isinstance(earlier, dict):
+        state["params"] = {**earlier, **state["params"]}
     # The captured state already holds every parameter value, including edits made after the
     # old overrides were applied; keeping the overrides would revert those edits on reopen.
     _store_engine(song_dir, track_id, engine, {**engine, "params": {}, "state": state})

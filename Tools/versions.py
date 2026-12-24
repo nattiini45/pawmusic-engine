@@ -94,15 +94,21 @@ def list_versions(root: Path) -> list[dict]:
             for short, subject in (line.split("\t", 1) for line in log.splitlines())]
 
 
-def _working_copy(root: Path, dest: Path):
+def _working_copy(root: Path, dest: Path, heard: list[str] | None = None):
+    """Copy the song and what it reads. With ``heard``, a file only other tracks name may be missing."""
     original = (root / "song.json").read_bytes()
     song = json.loads(original)
     sources = {track["source"] for track in song["tracks"].values()}
+    spare = set()
+    if heard is not None:
+        spare = sources - {track["source"] for tid, track in song["tracks"].items() if tid in heard}
     reference = (song.get("master", {}).get("reference") or {}).get("path")
     if reference and (not Path(reference).is_absolute() or Path(reference).resolve().is_relative_to(root)):
         sources.add(reference)
     for name in sources:
         source = project.resolve_song_asset(root, name)
+        if name in spare and not source.is_file():
+            continue
         target = project.resolve_song_asset(dest, source.relative_to(root).as_posix())
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
@@ -132,6 +138,8 @@ def _rebase_legacy_paths(root: Path, dest: Path, song: dict) -> None:
         if not Path(track["source"]).is_absolute():
             continue
         rel = project.resolve_song_asset(root, track["source"]).relative_to(root).as_posix()
+        if not (dest / rel).is_file():
+            continue  # only a track the preview replaces may be missing
         if track.get("locked") and project.compute_track_lock_sha256(dest, track, source=rel) != track.get("lock_sha256"):
             raise ValueError(f"Locked track integrity check failed for {tid}")
         track["source"] = rel
@@ -195,7 +203,8 @@ def _peaks(path: Path) -> list[float]:
 def _engine() -> str:
     import daw
 
-    return daw._engine_source_hash()[:16]
+    made_by = "\0".join((daw._engine_source_hash(), daw.np.__version__, daw.scipy.__version__))
+    return hashlib.sha256(made_by.encode("utf-8")).hexdigest()[:16]
 
 
 def prepare(root: Path, ref: str) -> dict:
@@ -208,10 +217,14 @@ def prepare(root: Path, ref: str) -> dict:
         project.require_song_repo(root)
         revision = project._git(root, "rev-parse", "--verify", ref + "^{commit}").stdout.strip()
         # The marker keeps a mix printed by an engine without the in-tune loop from being reused.
-        stored = json.loads(_blob(root, revision, "song.json"))["tracks"].values()
-        marker = "-tuned-pluck" if any(map(project.is_tuned_pluck, stored)) else ""
+        stored = json.loads(_blob(root, revision, "song.json"))
+        marker = "-tuned-pluck" if any(map(project.is_tuned_pluck, stored["tracks"].values())) else ""
+        # A file the mix reads outside the song is part of the key, as it is for the panes.
+        external = _external(root, stored)
+        if external is not None:
+            marker += "-" + hashlib.sha256(json.dumps(external, default=str).encode()).hexdigest()[:16]
         record = store / f"{revision}{marker}-{_engine()}.json"
-        if record.is_file():
+        if external is not None and record.is_file():
             try:
                 entry = json.loads(record.read_text(encoding="utf-8"))
                 intact = (project.file_sha256(audio_path(root, entry["audio"])) == entry["audio"]
@@ -229,7 +242,7 @@ def prepare(root: Path, ref: str) -> dict:
             return _mix(root, dest)
         _unpack(root, dest, revision)
         entry = _mix(root, dest)
-        if not entry["partial"]:
+        if not entry["partial"] and external is not None:
             project._write_json(record, entry)
         return entry
 
@@ -413,8 +426,13 @@ def _line(name: str) -> str:
     return slug or "tracks"
 
 
-def _read_scope(root: Path, tracks: list[str]) -> tuple[dict, dict[str, bytes]]:
-    """Read the selected tracks with their source bytes as one consistent state."""
+@project._song_write
+def _read_scope(root: Path, tracks: list[str]) -> tuple[dict, dict[str, bytes], set[str]]:
+    """Read the selected tracks with their source bytes as one consistent state, and name those
+    that share their origin, kind and source with another track of the song.
+
+    Under the song lock, so an edit that writes a source and then the song is never seen halfway.
+    """
     raw = project.song_json_path(root).read_bytes()
     song = json.loads(raw)
     unknown = [tid for tid in tracks if tid not in song["tracks"]]
@@ -441,7 +459,13 @@ def _read_scope(root: Path, tracks: list[str]) -> tuple[dict, dict[str, bytes]]:
     if project.song_json_path(root).read_bytes() != raw or any(
             project.resolve_song_asset(root, rel).read_bytes() != data for rel, data in files.items()):
         raise RuntimeError("The song changed while saving the snapshot. Retry.")
-    return {**song, "tracks": scope}, files
+    def origin(track):
+        source = track.get("restored_from") or track["source"]
+        return _identity(track), track.get("kind"), project.resolve_song_asset(root, source)
+
+    shared = {tid for tid in tracks if _identity(song["tracks"][tid]) and any(
+        other != tid and origin(song["tracks"][other]) == origin(song["tracks"][tid]) for other in song["tracks"])}
+    return {**song, "tracks": scope}, files, shared
 
 
 def save_tracks(root: Path, tracks: list[str], message: str, name: str | None = None) -> dict:
@@ -452,9 +476,9 @@ def save_tracks(root: Path, tracks: list[str], message: str, name: str | None = 
     message = (message or "").strip()
     if not message or len(message) > 200 or "\n" in message:
         raise ValueError("A one-line snapshot message of up to 200 characters is required")
-    display = (name or " + ".join(tracks)).strip()[:60]
+    display = " ".join((name or " + ".join(tracks)).split())[:60].strip()  # one line of the commit
     line = _line(display)
-    reduced, files = _read_scope(root, tracks)
+    reduced, files, shared = _read_scope(root, tracks)
     master = dict(reduced.get("master") or {})
     dropped_reference = bool(master.get("reference"))
     master["reference"] = None
@@ -468,7 +492,7 @@ def save_tracks(root: Path, tracks: list[str], message: str, name: str | None = 
         "format": MANIFEST_FORMAT, "line": line, "name": display, "revision": revision, "message": message,
         "created": project._now_iso(), "tracks": tracks, "base": base, "branch": project.current_branch(root),
         "sources": {tid: {"path": t["source"], "sha256": hashlib.sha256(files[t["source"]]).hexdigest(),
-                          "identity": _identity(t), "dependencies": _dependencies(t)}
+                          "identity": _identity(t), "dependencies": _dependencies(t), "shared": tid in shared}
                     for tid, t in reduced["tracks"].items()},
         "master_reference_dropped": dropped_reference,
     }
@@ -484,7 +508,7 @@ def save_tracks(root: Path, tracks: list[str], message: str, name: str | None = 
             lines.append(f"100644 {sha}\t{path}\n")
         _git_bytes(root, "update-index", "--add", "--index-info", data="".join(lines).encode(), index=index)
         tree = _git_bytes(root, "write-tree", index=index).stdout.decode().strip()
-    body = (f"{message}\n\nPaw-Scope: {','.join(tracks)}\nPaw-Line: {line}\nPaw-Name: {display}\n"
+    body = (f"{message}\n\nPaw-Scope: {json.dumps(tracks)}\nPaw-Line: {line}\nPaw-Name: {display}\n"
             f"Paw-Revision: {revision}\n")
     commit = _git_bytes(root, "commit-tree", tree, *(["-p", parent] if parent else []), "-F", "-",
                         data=body.encode()).stdout.decode().strip()
@@ -504,6 +528,15 @@ def save_tracks(root: Path, tracks: list[str], message: str, name: str | None = 
     return saved
 
 
+def _scope_names(line: str) -> list[str]:
+    """The tracks of a Paw-Scope line: a JSON list, or the comma list first written."""
+    try:
+        names = json.loads(line)
+    except ValueError:
+        names = None
+    return names if isinstance(names, list) else [name for name in line.split(",") if name]
+
+
 def list_snapshots(root: Path) -> dict:
     """Whole-song snapshots on any branch and every revision of every track line, newest first."""
     root = Path(root).resolve()
@@ -521,7 +554,7 @@ def list_snapshots(root: Path) -> dict:
             subject, _, trailers = body.partition("\n\n")
             fields = dict(re.findall(r"^Paw-([A-Za-z]+): (.*)$", trailers, re.M))
             items.append({"ref": short, "commit": short, "subject": subject.strip(), "at": at, "scope": "tracks",
-                          "tracks": [t for t in fields.get("Scope", "").split(",") if t],
+                          "tracks": _scope_names(fields.get("Scope") or ""),
                           "line": fields.get("Line") or name[len(SNAPSHOT_REFS):], "name": fields.get("Name", ""),
                           "revision": int(fields.get("Revision") or 0)})
     items.sort(key=lambda item: item["at"], reverse=True)
@@ -529,13 +562,13 @@ def list_snapshots(root: Path) -> dict:
     return {"snapshots": items, "tracks": list(song["tracks"]), "branch": project.current_branch(root)}
 
 
-def _extract(root: Path, revision: str, dest: Path) -> None:
+def _extract(root: Path, revision: str, dest: Path, scoped: bool) -> None:
     for path in ("midi", "stems", "takes", "renders"):
         (dest / path).mkdir(parents=True, exist_ok=True)
     _unpack(root, dest, revision)
-    if (dest / MANIFEST).is_file():
+    if scoped:
         (dest / TRACK_SONG).replace(dest / "song.json")
-    (dest / MANIFEST).unlink(missing_ok=True)
+        (dest / MANIFEST).unlink()
 
 
 def _blob(root: Path, revision: str, rel: str) -> bytes:
@@ -552,34 +585,38 @@ def _scoped(song: dict, tracks: list[str] | None, what: str) -> list[str]:
     return tracks
 
 
-def _matches(current: dict, snapshot: dict, scope: list[str]) -> dict[str, tuple[str, str]]:
+def _matches(current: dict, snapshot: dict, scope: list[str], shared: set[str]) -> dict[str, tuple[str, str]]:
     """Where each snapshot track lands in the current song: same name, renamed, or added.
 
     An added track whose name differs from a current one only in case gets a number,
     because a song cannot render two such names.
 
-    A rename keeps provenance and the source file. Tracks created in the same
+    A rename keeps provenance and the source file (the one a restored file came
+    from, where a restore gave it a new name). Tracks created in the same
     second share provenance, so a rename only counts when exactly one unclaimed
-    track has the same provenance, kind and source path.
+    track has the same provenance, kind and source path, and never for a track in
+    ``shared``: a selection snapshot does not hold the tracks it shared them with.
     """
     def key(track):
-        return _identity(track), track.get("kind"), track.get("source")
+        return _identity(track), track.get("kind"), track.get("restored_from") or track.get("source")
 
     out = {}
     loose = [tid for tid in current if tid not in snapshot]
     taken = {name.casefold() for name in current}
+    theirs = {name.casefold() for name in snapshot}
     for tid in scope:
         track = snapshot[tid]
         if tid in current:
             out[tid] = (tid, "same")
             continue
-        fits = [cur for cur in loose if _identity(track) and key(current[cur]) == key(track)]
+        fits = [cur for cur in loose
+                if tid not in shared and _identity(track) and key(current[cur]) == key(track)]
         twins = [other for other in snapshot if other not in current and key(snapshot[other]) == key(track)]
         if len(fits) == 1 and len(twins) == 1:
             out[tid] = (fits[0], "renamed")
             continue
         name, number = tid, 1
-        while name.casefold() in taken:
+        while name.casefold() in taken or (name != tid and name.casefold() in theirs):
             number += 1
             name = f"{tid}-{number}"
         taken.add(name.casefold())
@@ -601,13 +638,19 @@ def _drop_lost_sends(tid: str, track: dict, returns: set) -> list[str]:
     return [f"{tid}: send to {', '.join(lost)} skipped, that return is not in the current mix"]
 
 
-def _overlay(root: Path, dest: Path, snap: Path, scope: list[str], commit8: str) -> tuple[dict, list[str]]:
+def _shared(manifest: dict | None) -> set[str]:
+    """The saved tracks that shared their origin with another track of the song."""
+    return {tid for tid, info in ((manifest or {}).get("sources") or {}).items() if info.get("shared")}
+
+
+def _overlay(root: Path, dest: Path, snap: Path, scope: list[str], commit8: str,
+             shared: set[str]) -> tuple[dict, list[str]]:
     """Replace the scoped tracks of a working copy with their snapshot versions."""
     song = json.loads((dest / "song.json").read_text(encoding="utf-8"))
     snap_song = json.loads((snap / "song.json").read_text(encoding="utf-8"))
     returns = set(song.get("returns") or {})
     origin, warnings = {}, []
-    landing = _matches(song["tracks"], snap_song["tracks"], scope)
+    landing = _matches(song["tracks"], snap_song["tracks"], scope, shared)
     for tid in scope:
         track = dict(snap_song["tracks"][tid])
         if track.get("locked") and project.compute_track_lock_sha256(snap, track) != track.get("lock_sha256"):
@@ -695,11 +738,11 @@ def prepare_pane(root: Path, ref: str, tracks: list[str] | None = None, context:
     with tempfile.TemporaryDirectory(dir=store) as tmp:
         snap = Path(tmp) / "snapshot"
         if revision:
-            _extract(root, revision, snap)
+            _extract(root, revision, snap, manifest is not None)
         else:
             for path in ("midi", "stems", "takes", "renders"):
                 (snap / path).mkdir(parents=True, exist_ok=True)
-            _working_copy(root, snap)
+            _working_copy(root, snap, tracks if context == "solo" else None)
         snap_song = json.loads((snap / "song.json").read_text(encoding="utf-8"))
         _rebase_legacy_paths(root, snap, snap_song)
         what = "this snapshot" if revision else "the working song"
@@ -715,18 +758,24 @@ def prepare_pane(root: Path, ref: str, tracks: list[str] | None = None, context:
             dest = Path(tmp) / "song"
             for path in ("midi", "stems", "takes", "renders"):
                 (dest / path).mkdir(parents=True, exist_ok=True)
-            _working_copy(root, dest)
+            # The tracks the snapshot replaces need no working file: they are not heard.
+            working = json.loads((root / "song.json").read_text(encoding="utf-8"))
+            landing = _matches(working["tracks"], snap_song["tracks"], scope, _shared(manifest))
+            replaced = {target for target, _how in landing.values()}
+            _working_copy(root, dest, [tid for tid in working["tracks"] if tid not in replaced])
             current = json.loads((dest / "song.json").read_text(encoding="utf-8"))
             _rebase_legacy_paths(root, dest, current)
-            origin, more = _overlay(root, dest, snap, scope, revision[:8])
+            origin, more = _overlay(root, dest, snap, scope, revision[:8], _shared(manifest))
             warnings += more
         else:
             dest = snap
-            song = dict(snap_song, tracks={tid: snap_song["tracks"][tid] for tid in scope})
+            # The current mix is the whole working song, whichever tracks are selected.
+            shown = list(snap_song["tracks"]) if context == "mix" and not revision else scope
+            song = dict(snap_song, tracks={tid: snap_song["tracks"][tid] for tid in shown})
             key = ((song.get("master") or {}).get("sidechain") or {}).get("key_track")
             if key and key not in song["tracks"] and set((song["master"]["sidechain"].get("targets") or {})) & set(scope):
                 warnings.append(f"Ducking from {key} is off: {key} is not in this selection")
-            if len(scope) < len(snap_song["tracks"]):
+            if len(shown) < len(snap_song["tracks"]):
                 project._write_json(dest / "song.json", song)
             origin = {tid: {"from": tid, "match": "same"} for tid in scope}
         external = _external(dest, json.loads((dest / "song.json").read_text(encoding="utf-8")))
@@ -759,6 +808,8 @@ def prepare_pane(root: Path, ref: str, tracks: list[str] | None = None, context:
 @project._song_write
 def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
     """Bring chosen tracks back from any snapshot as one undoable edit. Nothing else changes."""
+    import midi_ops
+
     root = Path(root).resolve()
     tracks = _track_ids(tracks)
     revision = _resolve(root, ref)
@@ -767,7 +818,7 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
     _scoped(snap_song, tracks, "this snapshot")
     current = project.load_song(root)
     plan = []
-    landing = _matches(current["tracks"], snap_song["tracks"], tracks)
+    landing = _matches(current["tracks"], snap_song["tracks"], tracks, _shared(manifest))
     for tid in tracks:
         track = dict(snap_song["tracks"][tid])
         target, how = landing[tid]
@@ -782,31 +833,34 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
     scratch = project.resolve_song_asset(root, ".pawmusic")
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
-        for tid, _, _, track, source_rel, data, _ in plan:
+        for index, (tid, _, _, track, source_rel, data, _) in enumerate(plan):
             if track.get("locked"):
-                probe = Path(tmp) / tid
-                project._write_bytes(probe / source_rel, data)
+                probe = Path(tmp) / str(index)  # never the track's name, which may be a path
+                project._write_bytes(project.resolve_song_asset(probe, source_rel), data)
                 if project.compute_track_lock_sha256(probe, track, source=source_rel) != track.get("lock_sha256"):
                     raise ValueError(f"Locked track integrity check failed for {tid}")
     # Compared as files, not strings: two tracks can name one file in different ways.
     used = {tid: (root / t["source"]).resolve() for tid, t in current["tracks"].items()}
-    keep_audio, writes, restored = [], {}, []
+    writes, restored = {}, []
     for tid, target, how, track, source_rel, data, existing in plan:
         place = source_rel
         here = project.resolve_song_asset(root, place)
-        # Only a file the undo history records may be replaced where it is.
-        journaled = (place.startswith("midi/") and Path(place).suffix.lower() in (".mid", ".midi")
-                     if track.get("kind") == "midi" else track.get("kind") == "stem")
+        # Only a MIDI file may be rewritten where it is, as every MIDI edit does and undo
+        # reverses. A recording is never written over.
+        journaled = (track.get("kind") == "midi" and place.startswith("midi/")
+                     and Path(place).suffix.lower() in (".mid", ".midi"))
         owners = [other for other, path in used.items()
                   if path == here or (path.exists() and here.exists() and path.samefile(here))]
-        # A missing recording has nothing for undo to keep, so it comes back as a new file.
+        mine = used.get(target) if existing is not None and existing.get("kind") == track.get("kind") else None
         in_place = (existing is not None and existing["source"] == place and existing.get("kind") == track.get("kind")
-                    and owners == [target] and journaled and (track.get("kind") != "stem" or here.is_file()))
+                    and owners == [target] and journaled)
         if here.is_file() and here.read_bytes() == data:
             pass
+        elif mine is not None and mine.is_file() and mine.read_bytes() == data:
+            place = existing["source"]  # an earlier restore already put it there
         elif in_place:
-            if track.get("kind") == "stem":
-                keep_audio.append(place)
+            if here.exists():
+                midi_ops.refuse_unwritable(here, here.stat())
             writes[place] = data
         else:
             stem, suffix = Path(source_rel).stem, Path(source_rel).suffix
@@ -815,12 +869,18 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
             while True:
                 place = f"{folder}/{stem}-{revision[:8]}{'-' + str(n) if n else ''}{suffix}"
                 here = project.resolve_song_asset(root, place)
-                if here not in used.values() and place not in writes and (not here.exists() or here.read_bytes() == data):
+                # Compared without case: on Windows those are one file.
+                taken = {str(path).casefold() for path in used.values()}
+                taken.update(str(project.resolve_song_asset(root, key)).casefold()
+                             for key in writes if isinstance(key, str))
+                if str(here).casefold() not in taken and (not here.exists() or here.read_bytes() == data):
                     break
                 n += 1
             if not here.exists():
                 writes[place] = data
         restored.append({"track": target, "from": tid, "match": how, "source": place})
+        if place != source_rel:
+            track["restored_from"] = track.get("restored_from") or source_rel
         track.update(id=target, source=place)
         plan_track = track
         writes.setdefault(("track", target), plan_track)
@@ -829,7 +889,8 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
     label = "Restore " + ", ".join(r["track"] for r in restored) + " from " + (
         f"{manifest['name']} r{manifest['revision']}" if manifest else revision[:8])
     warnings = renamed_apart
-    with project.edit_transaction(root, label, audio=tuple(keep_audio)):
+    before = project.song_json_path(root).read_bytes()
+    with project.edit_transaction(root, label):
         song = project.load_song(root)
         returns = set(song.get("returns") or {})
         for key, value in writes.items():
@@ -842,7 +903,9 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
                     track["lock_sha256"] = project.compute_track_lock_sha256(root, track)
                 song["tracks"][key[1]] = track
         project.save_song(root, song)
-    return {"restored": restored, "commit": revision[:8], "label": label, "undo": True, "warnings": warnings}
+    # Restoring what is already there records no step, so Undo would reach the edit before it.
+    changed = any(isinstance(key, str) for key in writes) or project.song_json_path(root).read_bytes() != before
+    return {"restored": restored, "commit": revision[:8], "label": label, "undo": changed, "warnings": warnings}
 
 
 def bridge_snapshot(root: Path, args: dict) -> dict:
@@ -863,6 +926,7 @@ def at_tempo(root: Path, entry: dict, bpm: float) -> dict:
     """The same prepared mix played at another tempo with its pitch kept, so columns
     heard together stay on the same beat. Writes only a cached mix object."""
     import soundfile as sf
+    import daw
     import timing
 
     root = Path(root).resolve()
@@ -878,7 +942,7 @@ def at_tempo(root: Path, entry: dict, bpm: float) -> dict:
     if record.is_file():
         try:
             made = json.loads(record.read_text(encoding="utf-8"))
-            if project.file_sha256(audio_path(root, made["audio"])) != made["audio"]:
+            if "peaks" not in made or project.file_sha256(audio_path(root, made["audio"])) != made["audio"]:
                 made = None
         except (KeyError, TypeError, ValueError, FileNotFoundError):
             made = None
@@ -901,9 +965,13 @@ def at_tempo(root: Path, entry: dict, bpm: float) -> dict:
             os.replace(tmp, target)
         finally:
             tmp.unlink(missing_ok=True)
-        made = {"audio": digest, "seconds": length / rate}
+        # Stretching moves peaks and loudness, so both are read from what will be heard.
+        lufs = daw._measure_loudness(stretched)["lufs"] if length / rate >= 0.4 else None
+        if lufs is not None and (lufs <= -70 or not math.isfinite(lufs)):
+            lufs = None
+        made = {"audio": digest, "seconds": length / rate, "peaks": _peaks(target), "lufs": lufs}
         project._write_json(record, made)
-    return {**entry, "audio": made["audio"], "seconds": made["seconds"], "bpm": bpm, "sourceBpm": source_bpm}
+    return {**entry, **made, "bpm": bpm, "sourceBpm": source_bpm}
 
 
 def bridge_restore(root: Path, args: dict) -> dict:

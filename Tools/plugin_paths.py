@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import struct
 import sys
@@ -62,7 +63,10 @@ def trusted_file(value: str | Path, kind: str, *, bundle: bool = False) -> Path:
     """bundle=True also accepts a VST3 bundle folder (X.vst3/Contents/...) for instruments."""
     if kind not in {"vst3", "sfz"} or not isinstance(value, (str, Path)):
         raise ValueError("Choose a VST3 or SFZ file.")
-    source = local_path(value)
+    raw = os.fspath(value)
+    if not raw.startswith(("\\\\", "//")):
+        raw = str(Path.cwd() / raw)  # a relative name is read from the working folder
+    source = local_path(raw)
     suffix = "." + kind
     if source.suffix.lower() != suffix:
         raise ValueError(f"Expected a {suffix} file.")
@@ -70,12 +74,12 @@ def trusted_file(value: str | Path, kind: str, *, bundle: bool = False) -> Path:
     is_bundle = bundle and kind == "vst3" and path.is_dir()
     if path.suffix.lower() != suffix or not (path.is_file() or is_bundle):
         raise ValueError(f"Expected a regular {suffix} file.")
-    if is_bundle:
-        bundle_payload(path)
     # resolve(strict=True) expands both symlinks and Windows junctions.
     # Check actual directory identity as well, including on case-sensitive NTFS.
     for root in roots():
         if path.is_relative_to(root) and path.parents[len(path.parts) - len(root.parts) - 1].samefile(root):
+            if is_bundle:
+                bundle_payload(path)
             return path
     raise ValueError(f"The {kind.upper()} file is outside the configured trusted plug-in folders; "
                      f"list its folder in {SETTING} (a JSON list of absolute folders).")
@@ -87,19 +91,38 @@ def _bundle_arch() -> str:
         return {"amd64": "x86_64-win", "x86_64": "x86_64-win", "arm64": "arm64-win"}.get(machine, machine + "-win")
     if sys.platform.startswith("linux"):
         return {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine) + "-linux"
-    raise ValueError("VST3 bundle folders are supported on Windows and Linux only.")
+    raise ValueError("VST3 bundle folders are supported on Windows, Linux and macOS only.")
+
+
+def _mac_binary(bundle: Path) -> str:
+    """The executable a macOS bundle names in Info.plist, or else the bundle's own name."""
+    own = bundle.name[: -len(".vst3")]
+    info = bundle / "Contents" / "Info.plist"
+    try:
+        with info.open("rb") as handle:
+            name = plistlib.load(handle)["CFBundleExecutable"]
+    except Exception:  # absent or unreadable
+        return own
+    if not isinstance(name, str) or Path(name).name != name:
+        raise ValueError("The VST3 bundle's Info.plist does not name a file in Contents/MacOS.")
+    return name
 
 
 def bundle_payload(bundle: Path) -> Path:
     """The native module of a resolved VST3 bundle folder, after checking nothing in it leads outside.
 
     Layout (VST3 module format): NAME.vst3/Contents/<arch>/NAME.vst3 on Windows and
-    NAME.vst3/Contents/<arch>/NAME.so on Linux. Every entry, link targets included,
+    NAME.vst3/Contents/<arch>/NAME.so on Linux; on macOS Contents/MacOS/NAME, or the
+    executable Info.plist names. Every entry, link targets included,
     must stay inside the bundle, so a trusted folder cannot point at an untrusted binary.
     """
     bundle = Path(bundle)
     entries = 0
-    for folder, dirs, files in os.walk(bundle, followlinks=False):
+
+    def unlisted(error: OSError):
+        raise ValueError(f"The VST3 bundle cannot be fully checked: {error.strerror}.")
+
+    for folder, dirs, files in os.walk(bundle, followlinks=False, onerror=unlisted):
         for leaf in dirs + files:
             entries += 1
             if entries > MAX_BUNDLE_ENTRIES:
@@ -111,8 +134,11 @@ def bundle_payload(bundle: Path) -> Path:
                 raise ValueError(f"The VST3 bundle contains a broken link: {item.relative_to(bundle)}") from None
             if not target.is_relative_to(bundle):
                 raise ValueError(f"The VST3 bundle links outside itself: {item.relative_to(bundle)}")
-    suffix = ".vst3" if sys.platform.startswith("win") else ".so"
-    relative = Path("Contents") / _bundle_arch() / (bundle.name[: -len(".vst3")] + suffix)
+    if sys.platform == "darwin":
+        relative = Path("Contents") / "MacOS" / _mac_binary(bundle)
+    else:
+        suffix = ".vst3" if sys.platform.startswith("win") else ".so"
+        relative = Path("Contents") / _bundle_arch() / (bundle.name[: -len(".vst3")] + suffix)
     payload = bundle / relative
     try:
         resolved = payload.resolve(strict=True)
@@ -148,6 +174,22 @@ def checked_engine(engine: dict) -> dict:
             state_bytes(checked)
         return checked
     return engine
+
+
+def engine_to_save(engine: dict) -> dict:
+    """The instrument a track being saved keeps.
+
+    A file that is not there yet, or is named from the working folder, stays as
+    written. checked_engine() judges it when it loads.
+    """
+    try:
+        checked = checked_engine(engine)
+    except FileNotFoundError:
+        state_bytes(engine)  # a damaged saved sound is still refused
+        return engine
+    if checked is not engine and not Path(engine["path"]).is_absolute():
+        return engine
+    return checked
 
 
 def parse_vstpreset(data: bytes) -> tuple[str, dict[bytes, bytes]]:

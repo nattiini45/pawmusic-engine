@@ -138,15 +138,12 @@ def _split_template(template: str) -> list[str]:
     return out
 
 
-_UNSAFE_ARGUMENT_CHARS = set("&|<>^%\"'`\r\n;$()!{}")
-
-
 def _assert_safe_argument(value: str) -> None:
+    # Arguments go to an executable as a list, without a shell, so every character of a file
+    # name is literal. Only what no argument can carry whole is refused.
     for char in value:
-        if char in _UNSAFE_ARGUMENT_CHARS:
-            raise ValueError(
-                f"Refusing to pass {value!r}: it contains {char!r}, which a command line treats as syntax."
-            )
+        if char in "\r\n\x00":
+            raise ValueError(f"Refusing to pass {value!r}: an argument must be a single line.")
 
 
 def _windows_job(process):
@@ -225,6 +222,39 @@ def _stop_running() -> None:
         _stop_group(pid)
 
 
+_CREATE_SUSPENDED = 0x4
+
+
+def _resume(process) -> None:
+    """Let a child that was started suspended run, now that it is in its job."""
+    try:
+        import ctypes
+
+        resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        resume.argtypes = [ctypes.c_void_p]
+        if resume(int(process._handle)) != 0:
+            raise OSError("The program could not be resumed.")
+    except BaseException:
+        process.kill()
+        raise
+
+
+def _start_in_job(process):
+    """Put a suspended child in its job, then let it run. One that cannot be held never runs."""
+    job = None
+    try:
+        job = _windows_job(process)
+        if job is None:
+            raise OSError("The program could not be placed in a job object and was not run.")
+        _resume(process)
+    except BaseException:
+        process.kill()
+        process.wait()
+        _close_job(job)
+        raise
+    return job
+
+
 def _kill_tree(process, job=None) -> str:
     """Terminate the child and its descendants; report how far that reached."""
     status = "none"
@@ -239,11 +269,16 @@ def _kill_tree(process, job=None) -> str:
                 status = "none"
         if status != "tree":
             try:
-                open_child(
+                killer = open_child(
                     ["taskkill", "/T", "/F", "/PID", str(process.pid)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
-                ).wait()
+                )
+                try:
+                    killer.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    killer.kill()
+                    killer.wait()
                 status = "child"
             except OSError:
                 pass
@@ -330,11 +365,16 @@ def _run_command(template: str, input_path: Path, output_path: Path, prompt: str
             "ai_unconfigured",
             _install_hint(f"Invalid {ENV_VAR}: {exc}."),
         ) from exc
-    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    flags = {"start_new_session": True}
+    if os.name == "nt":
+        flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW | _CREATE_SUSPENDED}
     try:
         # No pipes: a program started by the wrapper must not hold this call open.
         process = open_child(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
-        job = _windows_job(process) if os.name == "nt" else None
+        job = None
+        if os.name == "nt":
+            # Suspended until it is in the job, so nothing it starts can be left outside.
+            job = _start_in_job(process)
     except OSError as exc:
         raise AiMasterError(
             "ai_unconfigured",

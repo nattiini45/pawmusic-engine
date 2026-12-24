@@ -8,8 +8,10 @@ holds ``song.json`` (canonical state), ``memory.md`` (producer notes),
 from __future__ import annotations
 
 import argparse
+import errno
 import functools
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -28,7 +30,8 @@ from typing import Any
 
 import timing
 from layout import ROOT
-from plugin_paths import checked_engine
+from plugin_paths import engine_to_save
+from publication import NO_LOCKING
 
 SCHEMA_VERSION = 1
 SONG_GITIGNORE = """.paw_cache/
@@ -112,6 +115,15 @@ def _try_lock(fd: int) -> bool:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
+    except OSError as exc:
+        if exc.errno not in NO_LOCKING:
+            raise
+        if exc.errno == errno.ENOLCK:
+            # Unlike a missing feature, this can pass, and others may hold locks meanwhile.
+            raise SongBusyError("The drive could not lock the song (no locks available); nothing was changed. "
+                                "Try again, or work on a copy on a local drive.") from exc
+        print("Warning: this drive has no file locking. Do not edit one song from two programs at once.",
+              file=sys.stderr)
     return True
 
 
@@ -125,7 +137,11 @@ def _unlock(fd: int) -> None:
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError as exc:
+                if exc.errno not in NO_LOCKING:
+                    raise
     finally:
         os.close(fd)
 
@@ -136,7 +152,12 @@ def _lock_file(root: Path, deadline: float) -> int:
     pause = 0.002
     while True:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-        if _try_lock(fd):
+        try:
+            taken = _try_lock(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if taken:
             # A lock file deleted and recreated meanwhile is another file: lock the current one.
             if os.name == "nt" or os.path.samestat(os.fstat(fd), os.stat(path)):
                 return fd
@@ -182,10 +203,20 @@ def song_edit(song_dir: Path):
 def _song_write(fn):
     """Run a project mutator, whose first argument is the song folder, under the song's write lock."""
 
+    first = next(iter(inspect.signature(fn).parameters))
+
     @functools.wraps(fn)
-    def locked(song_dir, *args, **kwargs):
+    def locked(*args, **kwargs):
+        if not args and first not in kwargs:
+            return fn(**kwargs)  # fails as the function itself would
+        song_dir = args[0] if args else kwargs[first]
+        # Only the first save starts from no song. Any other edit of a folder without one fails
+        # before the lock file, which would leave the folder no longer empty.
+        path = song_json_path(Path(song_dir))
+        if fn.__name__ != "save_song" and not path.is_file():
+            raise FileNotFoundError(f"Not a PawMusic song directory (missing {path})")
         with song_edit(song_dir):
-            return fn(song_dir, *args, **kwargs)
+            return fn(*args, **kwargs)
 
     return locked
 
@@ -723,7 +754,7 @@ def add_track(
         "id": track_id,
         "kind": kind,
         "source": src_path.relative_to(root.resolve()).as_posix(),
-        "engine": _with_tuning(kind, checked_engine(engine) if engine is not None else default_engine,
+        "engine": _with_tuning(kind, engine_to_save(engine) if engine is not None else default_engine,
                                copy_of or song["tracks"].get(track_id)),
         "clips": clips,
         "gain_db": float(gain_db),
@@ -763,7 +794,7 @@ def update_track(song_dir: Path, track_id: str, **updates: Any) -> dict[str, Any
                 raise FileNotFoundError(f"Track source does not exist: {src_path}")
             track["source"] = src_path.relative_to(root.resolve()).as_posix()
         elif k == "engine":
-            track[k] = _with_tuning(track["kind"], checked_engine(v), before)
+            track[k] = _with_tuning(track["kind"], engine_to_save(v), before)
         elif k == "pan":
             track["pan"] = float(max(-1.0, min(1.0, float(v))))
         elif k == "gain_db":
@@ -810,11 +841,11 @@ def set_tempo(song_dir: Path, bpm: float) -> dict[str, Any]:
         bar_s = daw.midi_ops.beats_per_bar((int(ts[0]), int(ts[1]))) * 60.0 / new_bpm
         end_frame = daw._song_end_frame(song, bar_s)
         active = daw._sounding_tracks(song.get("tracks", {}))
-        lost = daw._content_past_end(root, active, new_bpm, bar_s, end_frame, returns=song.get("returns"))
+        lost = daw._content_past_end(root, active, new_bpm, bar_s, end_frame, master=song.get("master"))
         for tid, info in lost.items():
             if "notes_past_end" in info:
                 warnings.append(f"Track '{tid}' would have {info['notes_past_end']} note(s) sounding past the song end")
-            elif info["peak_dbfs"] > daw.AUDIBLE_DBFS:
+            elif info.get("level_unknown") or info.get("adds_up") or info["peak_dbfs"] > daw.AUDIBLE_DBFS:
                 warnings.append(f"Track '{tid}' would play {info['seconds_past_end']:.3f} s past the song end")
     save_song(root, song)
     return {"bpm": new_bpm, "previous_bpm": previous, "beat_locked": beat_locked,
@@ -1012,9 +1043,13 @@ def branch(song_dir: Path, name: str, checkout_new: bool = True) -> str:
 def _require_clean(root: Path) -> None:
     require_song_repo(root)
     # Older song bundles only ignored WAVs one directory below renders/.
-    st = _git(root, "status", "--porcelain", "--", ".", ":(exclude)renders",
-              ":(exclude).paw_cache", ":(exclude).pawmusic")
-    if st.stdout.strip():
+    paths = (".", ":(exclude)renders", ":(exclude).paw_cache", ":(exclude).pawmusic")
+    changed = _git(root, "status", "--porcelain", "--untracked-files=no", "--", *paths).stdout
+    # A recording an undone restore left behind is kept and blocks nothing: Git itself
+    # refuses a switch that would write over it.
+    added = _git(root, "ls-files", "--others", "--exclude-standard", "--", *paths,
+                 ":(exclude)takes/restored").stdout
+    if changed.strip() or added.strip():
         raise RuntimeError(
             "Uncommitted song changes present; run 'snapshot' before switching branches."
         )

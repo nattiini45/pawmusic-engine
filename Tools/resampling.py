@@ -26,10 +26,13 @@ example) hold the whole input and convert it once at the end.
 
 from __future__ import annotations
 
+import errno
 import functools
+import hashlib
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess as sp
 import threading
 from typing import Iterable, Iterator
@@ -255,34 +258,89 @@ def decode_48k(source: Path, destination: Path, channels: int | None = None, bef
 
     The audio streams through in blocks: a plain WAV is read with libsndfile,
     anything else is decoded by ffmpeg at the file's own rate, so its default
-    resampler never runs; the conversion is to_48k's. The destination is
-    claimed by creating it exclusively, so an existing file, or one another
-    import creates first, is never overwritten or removed; a failed import
-    removes only the file it claimed.
+    resampler never runs; the conversion is to_48k's. The audio is written to a
+    file of its own beside the destination and given that name only if it is
+    still free. So an existing file, or one saved there meanwhile, is never
+    overwritten or removed.
     Raises RuntimeError with ffmpeg's message when a step fails.
     """
     destination = Path(destination)
+    if os.path.lexists(destination):
+        raise RuntimeError(f"File '{destination}' already exists.")
+    # Named for the destination, so a second import of one name stops here; short, so any name fits.
+    part = destination.with_name(f".import-{hashlib.sha256(destination.name.encode()).hexdigest()[:16]}.wav")
     try:
-        os.close(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+        os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
     except FileExistsError:
-        raise RuntimeError(f"File '{destination}' already exists.") from None
+        raise RuntimeError(f"'{destination}' is already being imported. If no import is running, "
+                           f"remove '{part.name}' beside it.") from None
     except OSError as exc:
         raise RuntimeError(f"Cannot create '{destination}': {exc.strerror}") from None
     deadline = Deadline(timeout)
     try:
-        plain = _plain_wav(source, channels)
+        # libsndfile knows nothing of ffmpeg's options, so a request with any goes to ffmpeg.
+        plain = None if before_input or select else _plain_wav(source, channels)
+        frames = None
         if plain is not None:
             try:
-                return _write_48k(plain, destination, deadline)
+                frames = _write_48k(plain, part, deadline)
             except _NotPlain:
-                plain = None
-        with _ffmpeg_source(source, channels, before_input, select, deadline) as decoded:
-            return _write_48k(decoded, destination, deadline)
+                pass
+        if frames is None:
+            with _ffmpeg_source(source, channels, before_input, select, deadline) as decoded:
+                frames = _write_48k(decoded, part, deadline)
+        _publish(part, destination)
+        return frames
     except BaseException:
-        destination.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         raise
     finally:
         deadline.cancel()
+
+
+# What os.link answers on a drive that has no hard links, such as FAT, exFAT or some network shares.
+_NO_LINKS = (errno.EPERM, errno.EACCES, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
+def _copy_to_new(part: Path, destination: Path) -> None:
+    """Copy into a file created under a free name, never over one.
+
+    No rename here is sure to refuse a taken name, so the audio goes into the file
+    this call created. Nothing is removed by that name afterwards, not even after a
+    failed copy: another program may have saved its own file there meanwhile.
+    """
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as out, part.open("rb") as audio:
+            shutil.copyfileobj(audio, out, 1 << 20)
+            out.flush()
+            ours = os.path.samestat(os.fstat(out.fileno()), os.lstat(destination))
+    except OSError as exc:
+        raise RuntimeError(f"Cannot save '{destination}': {exc.strerror}. Part of it may be left there; "
+                           "delete that before importing again.") from None
+    if not ours:
+        raise FileExistsError(errno.EEXIST, "File exists", str(destination))
+    part.unlink()
+
+
+def _publish(part: Path, destination: Path) -> None:
+    """Give finished audio its name. That fails when the name is taken, so nothing is written over."""
+    try:
+        if os.name == "nt":
+            os.rename(part, destination)  # Windows never renames over a file
+            return
+        try:
+            os.link(part, destination)
+        except OSError as exc:
+            if exc.errno not in _NO_LINKS:
+                raise
+            _copy_to_new(part, destination)
+        else:
+            part.unlink()
+    except FileExistsError:
+        raise RuntimeError(f"File '{destination}' was saved by someone else during the import and was left alone.") from None
+    except OSError as exc:
+        raise RuntimeError(f"Cannot save '{destination}': {exc.strerror}.") from None
 
 
 class _NotPlain(Exception):
@@ -321,15 +379,23 @@ class Deadline:
             self.timer.cancel()
 
 
+def _in_time(data: Iterable[np.ndarray], deadline: Deadline, command: list[str]) -> Iterator[np.ndarray]:
+    """The blocks, stopping as soon as the deadline has passed."""
+    for block in data:
+        deadline.check(command)
+        yield block
+    deadline.check(command)
+
+
 def _write_48k(source: tuple[int, int, Iterable[np.ndarray]], destination: Path, deadline: Deadline) -> int:
     rate, channels, data = source
     command = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "f32le",
-               "-ar", str(S), "-ac", str(channels), "-i", "-", "-c:a", "pcm_f32le", str(destination)]
+               "-ar", str(S), "-ac", str(channels), "-i", "-", "-c:a", "pcm_f32le", "-rf64", "auto", str(destination)]
     writer = None
     frames = 0
     stopped = False
     try:
-        for y in convert_blocks(data, rate, channels):
+        for y in convert_blocks(_in_time(data, deadline, command), rate, channels):
             if writer is None:
                 writer = deadline.watch(open_child(command, stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.PIPE))
                 errors = _Drain(writer.stderr)
@@ -425,7 +491,8 @@ class _ffmpeg_source:
     def __init__(self, source: Path, channels: int | None, before_input: tuple, select: tuple, deadline: Deadline):
         layout = [] if channels is None else ["-ac", str(int(channels))]
         self.command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *before_input,
-                        "-i", str(source), *select, *layout, "-c:a", "pcm_f32le", "-f", "wav", "-"]
+                        "-i", str(source), *select, *layout, "-map_metadata", "-1",
+                        "-c:a", "pcm_f32le", "-f", "wav", "-"]
         self.deadline = deadline
         self.child = deadline.watch(open_child(self.command, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE))
         self.errors = _Drain(self.child.stderr)

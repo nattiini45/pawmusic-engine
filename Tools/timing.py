@@ -34,6 +34,11 @@ HOP = 512
 TOLERANCE = 600
 # Audio after each transient is copied unstretched for this long.
 ATTACK_S = 0.02
+_MIN_LOOP = 64
+# How much faster or slower than recorded audio can follow a tempo.
+MAX_STRETCH = 4
+# A slice starts this many samples ahead of its attack.
+_PRE_ROLL = 16
 # A slice cut short in slices mode fades out over this long to avoid a click.
 SLICE_FADE_S = 0.004
 # An average this far below the channels (-12 dB) has cancelled them.
@@ -145,13 +150,14 @@ def transients(audio: np.ndarray, sample_rate: int) -> list[int]:
 
 
 def _onsets(mono: np.ndarray, sample_rate: int) -> list[int]:
-    """A fast rise above the recent level."""
+    """The first loud sample of each fast rise above the recent level."""
     n = len(mono)
     hop = 128
-    if n < 4 * hop:
+    if not n:
         return []
-    frames = n // hop
-    power = np.square(mono[: frames * hop]).reshape(frames, hop).mean(axis=1)
+    frames = -(-n // hop)
+    # The last block is padded with silence, so a sound in it counts too.
+    power = np.square(np.pad(mono, (0, frames * hop - n))).reshape(frames, hop).mean(axis=1)
     level = 10.0 * np.log10(power + 1e-12)
     ceiling = float(level.max())
     if ceiling < -70.0:
@@ -171,10 +177,9 @@ def _onsets(mono: np.ndarray, sample_rate: int) -> list[int]:
         if peak <= 0.0:
             continue
         first = lo + int(np.flatnonzero(np.abs(mono[lo:hi]) >= 0.25 * peak)[0])
-        start = max(0, first - 16)
-        if found and start <= found[-1]:
+        if found and first <= found[-1]:
             continue
-        found.append(start)
+        found.append(first)
         last = i
     return found
 
@@ -189,8 +194,50 @@ def _fit_slice(seg: np.ndarray, length: int, sample_rate: int) -> np.ndarray:
     keep = min(length, len(seg))
     out[:keep] = seg[:keep]
     if keep < len(seg):
-        fade = min(keep, max(1, int(round(SLICE_FADE_S * sample_rate))))
+        # Never longer than the last quarter, so a very short slice keeps its attack.
+        fade = max(1, min(keep // 4, int(round(SLICE_FADE_S * sample_rate))))
         out[keep - fade : keep] *= np.linspace(1.0, 0.0, fade, endpoint=False)[:, None]
+    return out
+
+
+def _extend_short(seg: np.ndarray, length: int) -> np.ndarray:
+    """Lengthen a short slice by repeating its last period, ending on its own last samples."""
+    n = len(seg)
+    mono = downmix(seg)
+    window = n // 2
+    tail = mono[-window:]
+    lags = np.arange(16, n - window + 1)
+    earlier = [mono[n - window - lag : n - lag] for lag in lags]
+    scores = [float(tail @ part) / (float(np.linalg.norm(part)) + 1e-12) for part in earlier]
+    period = int(lags[int(np.argmax(scores))])
+    out = np.empty((length, seg.shape[1]), dtype=np.float64)
+    out[:n] = seg
+    for at in range(n, length, period):
+        out[at : at + period] = out[at - period : at][: length - at]
+    # Short, so a phase mismatch there is a blip rather than a hole, and never over the copied slice.
+    join = min(128, n, length - n)
+    ramp = np.linspace(0.0, 1.0, join + 1)[1:, None]
+    out[-join:] = out[-join:] * (1.0 - ramp) + seg[-join:] * ramp
+    return out
+
+
+def _splice(seg: np.ndarray, length: int, sample_rate: int) -> np.ndarray:
+    """Shorten a slice by one short crossfade from its head into its tail, where the two agree best."""
+    skip = len(seg) - length
+    join = min(128, length // 2)
+    mono = downmix(seg)
+    first = min(int(round(ATTACK_S * sample_rate)), length - join)
+    places = range(first, length - join + 1, 16)
+    scores = []
+    for at in places:
+        head, tail = mono[at : at + join], mono[at + skip : at + skip + join]
+        scores.append(float(head @ tail) / (float(np.linalg.norm(head) * np.linalg.norm(tail)) + 1e-12))
+    at = places[int(np.argmax(scores))]
+    ramp = np.linspace(0.0, 1.0, join)[:, None]
+    out = np.empty((length, seg.shape[1]), dtype=np.float64)
+    out[:at] = seg[:at]
+    out[at : at + join] = seg[at : at + join] * (1.0 - ramp) + seg[at + skip : at + skip + join] * ramp
+    out[at + join :] = seg[at + skip + join :]
     return out
 
 
@@ -203,12 +250,14 @@ def _wsola(seg: np.ndarray, length: int, sample_rate: int) -> np.ndarray:
     n = len(seg)
     if length == n:
         return seg.astype(np.float64, copy=True)
+    if length > n >= _MIN_LOOP and n <= 2 * FRAME:
+        # A short slice has too few places to read frames from, and padding it would leave a gap.
+        return _extend_short(seg, length)
+    if _MIN_LOOP <= length < n and length <= 2 * FRAME:
+        # Cutting would step at the end, and frames pinned to both ends can cancel each other.
+        return _splice(seg, length, sample_rate)
     if n < FRAME or length < FRAME:
         return _fit_slice(seg, length, sample_rate)
-    if length == FRAME:
-        # One frame has no room for two: cross from the head of the slice into its tail.
-        ramp = np.linspace(0.0, 1.0, FRAME)[:, None]
-        return seg[:FRAME] * (1.0 - ramp) + seg[-FRAME:] * ramp
     mono = downmix(seg)
     attack = max(0, min(int(round(ATTACK_S * sample_rate)), n - FRAME, length - FRAME))
     last = length - FRAME
@@ -232,7 +281,13 @@ def _wsola(seg: np.ndarray, length: int, sample_rate: int) -> np.ndarray:
             natural = min(prev_a + (o - prev_o), n - FRAME)
             lo = max(0, ideal_i - TOLERANCE)
             hi = min(n - FRAME, ideal_i + TOLERANCE)
-            template = mono[natural : natural + FRAME] * window
+            target = mono[natural : natural + FRAME].copy()
+            if o + FRAME > last:
+                # Where the frame reaches the pinned last one, line up with that too.
+                shared = o + FRAME - last
+                blend = np.linspace(0.0, 1.0, shared)
+                target[-shared:] = target[-shared:] * (1.0 - blend) + mono[n - FRAME : n - FRAME + shared] * blend
+            template = target * window
             score = signal.correlate(mono[lo : hi + FRAME], template, mode="valid", method="fft")
             a = lo + int(np.argmax(score)) if np.any(score) else ideal_i
         w = window.copy()
@@ -266,20 +321,44 @@ def warp(
     if mode not in WARP_MODES:
         raise ValueError(f"warp_mode must be one of {WARP_MODES}")
     x = np.asarray(audio, dtype=np.float32)
+    if x.ndim == 1:
+        return warp(x[:, None], src_anchors, dst_anchors, sample_rate, mode)[:, 0]
     src = np.asarray(list(src_anchors), dtype=np.float64)
     dst = np.asarray(list(dst_anchors), dtype=np.float64)
     if len(src) < 2 or len(src) != len(dst) or src[0] != 0.0 or dst[0] != 0.0 or src[-1] != len(x):
         raise ValueError("Warp anchors must run from (0, 0) to the end of the audio")
     if np.any(np.diff(src) <= 0) or np.any(np.diff(dst) <= 0):
         raise ValueError("Warp anchors must increase")
+    was, now = np.diff(src), np.diff(dst)
+    # One sample of slack for anchors that were rounded.
+    if np.any(now > MAX_STRETCH * was + 1) or np.any(was > MAX_STRETCH * now + 1):
+        raise ValueError(
+            f"Audio can follow a tempo at most {MAX_STRETCH} times faster or slower than it was recorded; "
+            "change the tempo or the track's source_bpm"
+        )
     length = int(round(dst[-1]))
     if length == len(x) and np.array_equal(src, dst):
         return x.copy()
-    bounds = sorted({0, len(x), *transients(x, sample_rate), *(int(round(s)) for s in src[1:-1])})
-    marks = [int(round(float(np.interp(b, src, dst)))) for b in bounds]
+    attacks = transients(x, sample_rate)
+    # Each cut ahead of an attack, with the attack it belongs to.
+    run_ups = {max(0, a - _PRE_ROLL): a for a in attacks}
+    # An anchor inside an attack is no place to cut: the map already places the attack.
+    anchors = (int(round(s)) for s in src[1:-1])
+    anchors = (c for c in anchors if not any(-_PRE_ROLL < c - a <= _PRE_ROLL for a in attacks))
+    bounds = sorted({0, len(x), *run_ups, *anchors})
+    place = lambda sample: min(length - 1, int(round(float(np.interp(sample, src, dst)))))
+    # A take can open on an attack, which has only the samples before it to give up.
+    starts, marks = [max(0, run_ups[0] - place(run_ups[0])) if 0 in run_ups else 0], [0]
+    for b in bounds[1:]:
+        # The attack lands where the map puts it; the run-up before it is not squeezed.
+        ahead = run_ups.get(b, b) - b
+        mark = (place(b + ahead) if ahead else int(round(float(np.interp(b, src, dst))))) - ahead
+        marks.append(min(length, max(marks[-1], mark)))
+        # Where the output has no room for all of the run-up, the source gives up as much of it.
+        starts.append(b + max(0, min(ahead, marks[-1] - mark)))
     marks[-1] = length
     out = np.zeros((length, x.shape[1]), dtype=np.float64)
-    for s0, s1, d0, d1 in zip(bounds, bounds[1:], marks, marks[1:]):
+    for s0, s1, d0, d1 in zip(starts, bounds[1:], marks, marks[1:]):
         if d1 <= d0:
             continue
         seg = x[s0:s1].astype(np.float64)

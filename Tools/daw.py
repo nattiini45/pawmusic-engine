@@ -9,6 +9,7 @@ caching, lock verification, 24-bit FLAC mastering, and render receipts.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import json
@@ -180,7 +181,7 @@ def _code_digest(code: types.CodeType, digest: "hashlib._Hash") -> None:
         if isinstance(const, types.CodeType):
             _code_digest(const, digest)
         else:
-            digest.update(_canonical(const).encode("utf-8", "replace"))
+            digest.update(_canonical(const).encode("utf-8", "replace") + b"\0")
 
 
 def _source_digest(data: bytes, name: str) -> bytes:
@@ -296,10 +297,20 @@ def _apply_fade(buf: np.ndarray, fade_in_s: float, fade_out_s: float) -> np.ndar
     return buf
 
 
+def _drum_hit_s(pitch: int) -> float:
+    """How long a built-in drum hit sounds, whatever the length of its note."""
+    return 0.65 if pitch in (46, 49, 57) else 0.35
+
+
+def _release_s(synth_name: str, params: dict[str, Any]) -> float:
+    """How long a built-in synth note keeps sounding after its note-off."""
+    return float(params.get("release_s", 0.35 if synth_name == "pad" else 0.14))
+
+
 def _synth_drum_hit(pitch: int, vel: int, seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed + pitch)
     amp = (vel / 127.0) ** 1.3
-    dur = 0.65 if pitch in (46, 49, 57) else 0.35
+    dur = _drum_hit_s(pitch)
     u = np.arange(int(dur * S), dtype=np.float32) / S
     w = rng.standard_normal(len(u)).astype(np.float32)
 
@@ -447,7 +458,7 @@ def render_builtin_synth(
                 out[lo - start_frame : hi - start_frame] += hit[lo - i0 : hi - i0]
             continue
 
-        rel_s = float(params.get("release_s", 0.35 if synth_name == "pad" else 0.14))
+        rel_s = _release_s(synth_name, params)
         att_s = float(params.get("attack_s", 0.18 if synth_name == "pad" else 0.005))
         note_len = min(timeline_frames - i0, max(1, int(round((d_t + rel_s) * S))))
         if i0 + note_len <= start_frame:
@@ -560,30 +571,43 @@ def _load_audio_stereo_48k(path: Path, cache_dir: Path | None = None) -> np.ndar
     keyed on its content and the converting code, so later renders read it back.
     """
     cached = None
-    info = sf.info(str(path)) if cache_dir is not None else None
-    if info is not None and info.samplerate != S:
-        expected = -(-info.frames * S // info.samplerate)
-        key = "\0".join((project.file_sha256(path), _engine_source_hash(), scipy.__version__, np.__version__))
-        cached = cache_dir / f"source48_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}.wav"
-        if cached.is_file():
-            try:
-                x, sr = sf.read(str(cached), always_2d=True, dtype="float32")
-            except sf.LibsndfileError:
-                sr = 0  # an unreadable entry is converted again below
-            if sr == S and x.shape == (expected, 2) and np.isfinite(x).all():
-                os.utime(cached)
-                return np.ascontiguousarray(x)
-    with sf.SoundFile(str(path)) as f:
-        if f.samplerate == S:
-            x = f.read(dtype="float32", always_2d=True)
-        else:
-            x = _convert_stereo_48k(f)
+    # One open file, so what is hashed is what is decoded, whatever is saved under the name meanwhile.
+    with path.open("rb") as handle:
+        info = sf.info(handle) if cache_dir is not None else None
+        if info is not None and info.samplerate != S:
+            expected = -(-info.frames * S // info.samplerate)
+            handle.seek(0)
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            key = "\0".join((digest, _engine_source_hash(), scipy.__version__, np.__version__))
+            cached = cache_dir / f"source48_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}.wav"
+            if cached.is_file():
+                try:
+                    x, sr = sf.read(str(cached), always_2d=True, dtype="float32")
+                except sf.LibsndfileError:
+                    sr = 0  # an unreadable entry is converted again below
+                if sr == S and x.shape == (expected, 2) and np.isfinite(x).all():
+                    try:
+                        os.utime(cached)
+                    except OSError:
+                        pass  # another render pruned it, and the audio is already read
+                    return np.ascontiguousarray(x)
+        handle.seek(0)
+        with sf.SoundFile(handle) as f:
+            if f.samplerate == S:
+                x = f.read(dtype="float32", always_2d=True)
+            else:
+                x = _convert_stereo_48k(f)
+        if cached is not None:
+            # A file saved into while it was read is not the one that was hashed, and may be neither take.
+            handle.seek(0)
+            if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
+                raise RuntimeError(f"{path.name} changed while it was read; render again")
     if x.shape[1] == 1:
         x = np.repeat(x, 2, axis=1)
     elif x.shape[1] > 2:
         x = x[:, :2]
     if cached is not None:
-        _write_wav_atomic(cached, x)
+        _write_wav_atomic(cached, x, cache=True)
     return x
 
 
@@ -858,6 +882,20 @@ def _apply_fx(audio, spec, fx_auto=None, bar_s=1.0, start_frame=0, *, isolated=F
     return _apply_fx_stages_automated(audio, _resolve_fx_stages(spec), fx_auto, bar_s, start_frame)
 
 
+def _print_guitar(src_path: Path, loop_end: int | None) -> np.ndarray:
+    """The whole print of a guitar job, without the notes at or past the loop end."""
+    import guitar
+
+    job = json.loads(src_path.read_text(encoding="utf-8"))
+    if loop_end is not None:
+        job["notes"] = [note for note in job["notes"] if guitar.n(note[0]) < loop_end]
+        if not job["notes"]:
+            return np.zeros((0, 2), dtype=np.float32)  # print_lead requires a note
+    with tempfile.TemporaryDirectory() as tmp:
+        parts = guitar.print_lead(folder=Path(tmp) / "g", **job)
+        return np.ascontiguousarray(sum(parts.values()), dtype=np.float32)
+
+
 def _render_raw_track(
     song_dir: Path,
     track: dict[str, Any],
@@ -930,7 +968,8 @@ def _render_raw_track(
             if offset >= loop_end:
                 continue
             cutoff = loop_end - offset + round(float(clip.get("trim_start_s", 0)) * S)
-            raw = _render_raw_track(
+            # A guitar job is placed as printed, so trim and fades see all of it.
+            raw = _print_guitar(src_path, cutoff) if etype == "guitar" else _render_raw_track(
                 song_dir, dict(track, clips=[], fx=[]), bpm, bar_s, timeline_frames,
                 vst_host_mode=vst_host_mode, vst_host_timeout=vst_host_timeout, loop_end=cutoff,
                 use_cache=use_cache,
@@ -997,19 +1036,7 @@ def _render_raw_track(
             raw = np.ascontiguousarray(out.T, dtype=np.float32)
         buf = _from_full(raw)
     elif etype == "guitar":
-        import guitar
-
-        job = json.loads(src_path.read_text(encoding="utf-8"))
-        if loop_end is not None:
-            job["notes"] = [note for note in job["notes"] if guitar.n(note[0]) < loop_end]
-        if loop_end is not None and not job["notes"]:
-            # print_lead requires a note. Keep silence in the normal FX path.
-            buf = np.zeros((render_frames, 2), dtype=np.float32)
-        else:
-            with tempfile.TemporaryDirectory() as tmp:
-                parts = guitar.print_lead(folder=Path(tmp) / "g", **job)
-                raw = np.ascontiguousarray(sum(parts.values()), dtype=np.float32)
-            buf = _from_full(raw)
+        buf = _from_full(_print_guitar(src_path, loop_end))
     else:
         raise ValueError(f"Unsupported track engine type: {etype}")
 
@@ -1086,15 +1113,20 @@ def _content_past_end(
     bar_s: float,
     end_frame: int,
     use_cache: bool = True,
-    returns: dict[str, dict[str, Any]] | None = None,
+    master: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Audio and notes of the given tracks that start or continue past ``end_frame``."""
     lost: dict[str, dict[str, Any]] = {}
     for tid, track in tracks.items():
         try:
-            lost.update(_track_past_end(root, tid, track, bpm, bar_s, end_frame, use_cache, returns or {}))
+            lost.update(_track_past_end(root, tid, track, bpm, bar_s, end_frame, use_cache, master or {}))
         except (OSError, EOFError, sf.LibsndfileError):
             continue  # an unreadable source fails, or is reported, by the render itself
+    # Tails too quiet to hear one by one can be heard together: their peaks bound the sum.
+    plain = [info for info in lost.values() if "peak_dbfs" in info and not info.get("level_unknown")]
+    if sum(db_to_lin(info["peak_dbfs"]) for info in plain) > db_to_lin(AUDIBLE_DBFS):
+        for info in plain:
+            info["adds_up"] = True
     return lost
 
 
@@ -1115,63 +1147,75 @@ def _cut_warnings(truncated: dict[str, dict[str, Any]]) -> list[str]:
     for tid, info in truncated.items():
         if "notes_past_end" in info:
             warnings.append(f"Track '{tid}' has {info['notes_past_end']} note(s) sounding past the song end")
+        elif info.get("level_unknown"):
+            warnings.append(
+                f"Track '{tid}' plays {info['seconds_past_end']:.3f} s past the song end "
+                "(effects, sends or master processing follow, so any signal counts)"
+            )
         elif info["peak_dbfs"] > AUDIBLE_DBFS:
             warnings.append(
                 f"Track '{tid}' plays {info['seconds_past_end']:.3f} s past the song end "
                 f"(peak {info['peak_dbfs']:.1f} dBFS)"
             )
+        elif info.get("adds_up"):
+            warnings.append(
+                f"Track '{tid}' plays {info['seconds_past_end']:.3f} s past the song end "
+                "(quiet alone, but the tails of the tracks add up)"
+            )
     return warnings
 
 
-def _gain_silences(track: dict[str, Any], bar_s: float, start_frame: int, end_frame: int, clip_gain_db: float) -> bool:
-    """True when gain, pan and automation keep even a signal 12 dB over full scale inaudible."""
-    for at in range(start_frame, end_frame, _TAIL_BLOCK):
-        loud = np.full((min(_TAIL_BLOCK, end_frame - at), 2), db_to_lin(12.0 + clip_gain_db), dtype=np.float32)
-        if float(np.max(np.abs(_track_gain_pan(track, loud, bar_s, at)))) > db_to_lin(AUDIBLE_DBFS):
-            return False
-    return True
+def _level_can_rise(track: dict[str, Any], master: dict[str, Any]) -> bool:
+    """True when effects, sends or master processing follow the fader, so no level measured
+    before them shows that a cut is silent."""
+    auto = track.get("automation")
+    sends = auto.get("sends") if isinstance(auto, dict) else None
+    reference = master.get("reference")
+    matched = isinstance(reference, dict) and reference.get("path") and reference.get("amount")
+    return bool(track.get("fx") or track.get("sends") or sends or master.get("fx") or matched
+                or (master.get("normalize") and master.get("loudness_target_lufs") is not None))
 
 
-def _measure_fx(audio: np.ndarray, spec: Any, fx_auto: Any = None, bar_s: float = 1.0, at: int = 0) -> np.ndarray | None:
-    """A copy of the audio through an effect chain, for measuring. None when the chain cannot run,
-    which the render itself reports."""
-    try:
-        return _apply_fx(audio.copy(), spec, fx_auto, bar_s, at, isolated=True)
-    except Exception:
-        return None
+def _master_lift_db(master: dict[str, Any]) -> float:
+    """The most the master gain and peak stage add to a level measured before them. The maximizer
+    (the JUCE limiter) raises everything under its threshold by 3.75 dB minus its ceiling."""
+    lift = max(0.0, float(master.get("gain_db", 0.0)))
+    ceiling = master.get("ceiling_db")
+    if ceiling is not None and master.get("limiter", "maximizer") == "maximizer":
+        lift += max(0.0, 3.75 - float(ceiling))
+    return lift
 
 
-def _heard_tail(track: dict[str, Any], block: np.ndarray, bar_s: float, at: int, returns: dict[str, dict[str, Any]]):
-    """What a cut piece of a track's audio adds to the mix, as far as it can be heard from that piece:
-    the track after its effects and fader, then each return it sends to."""
-    auto = track.get("automation") or {}
-    auto = auto if isinstance(auto, dict) else {}
-    if track.get("fx"):
-        through = _measure_fx(block, track["fx"], auto.get("fx"), bar_s, at)
-        block = block if through is None else through
-    processed = _track_gain_pan(track, block, bar_s, at)
-    yield processed
-    send_auto = auto.get("sends") or {}
-    sends = dict(track.get("sends") or {})
-    for name, points in send_auto.items():
-        if points:
-            sends.setdefault(name, 0.0)
-    for name, send_db in sends.items():
-        bus = returns.get(name)
-        if not bus:
-            continue  # the render reports an unknown return
-        curve = _automation_curve(send_auto.get(name), float(send_db), bar_s, len(processed), at)
-        sent = processed * np.power(10.0, curve.astype(np.float64) / 20.0).astype(np.float32)[:, None]
-        wet = _measure_fx(sent, bus["chain"])
-        if wet is not None:
-            yield wet * db_to_lin(float(bus.get("gain_db", 0.0)))
+def _loudest_gain_db(track: dict[str, Any], bar_s: float, start_frame: int, end_frame: int) -> float:
+    """The highest fader setting between two frames. Automation is linear between its points."""
+    auto = track.get("automation")
+    points = auto.get("gain_db") if isinstance(auto, dict) else None
+    if not points:
+        return float(track.get("gain_db", 0.0))
+    pts = sorted((float(b) * bar_s * S, float(v)) for b, v in points)
+    xs, ys = [x for x, _v in pts], [v for _x, v in pts]
+    inside = [v for x, v in pts if start_frame < x < end_frame]
+    return max([*inside, *(float(v) for v in np.interp([start_frame, end_frame], xs, ys))])
 
 
-def _note_spans(etype: str, src_path: Path, bpm: float) -> list[tuple[float, float]]:
-    """Each note's start and end in seconds. A guitar job is already written in seconds."""
+def _note_spans(etype: str, src_path: Path, bpm: float, engine: dict[str, Any]) -> list[tuple[float, float]]:
+    """Each note's start and end in seconds. A built-in drum hit lasts its own length. A pad,
+    or a sound with a release of its own, rings on for it; the other built-in sounds only fade
+    briefly after a note-off, which counts as its end. A guitar job is already written in seconds."""
     if etype != "guitar":
         spb = 60.0 / bpm
-        return [(n.start_beat * spb, (n.start_beat + n.dur_beat) * spb) for n in midi_ops.read_midi(src_path).notes]
+        name = engine.get("name", "pluck")
+        params = engine.get("params") or {}
+        release = _release_s(name, params) if etype == "synth" and (name == "pad" or "release_s" in params) else 0.0
+
+        def length(n) -> float:
+            if etype != "synth":
+                return n.dur_beat * spb
+            if name == "kit" or n.channel == 9:
+                return _drum_hit_s(n.pitch)
+            return max(0.02, n.dur_beat * spb) + release
+
+        return [(n.start_beat * spb, n.start_beat * spb + length(n)) for n in midi_ops.read_midi(src_path).notes]
     try:
         job = json.loads(src_path.read_text(encoding="utf-8"))
         return [(float(n[0]), float(n[0]) + float(n[2])) for n in job["notes"]]
@@ -1179,9 +1223,19 @@ def _note_spans(etype: str, src_path: Path, bpm: float) -> list[tuple[float, flo
         return []  # the guitar renderer reports an invalid job itself
 
 
+def _heard_tail(track: dict[str, Any], block: np.ndarray, bar_s: float, start_frame: int) -> np.ndarray:
+    """A block after the fader and panner, with a side the panner mutes at exactly zero."""
+    out = _track_gain_pan(track, block, bar_s, start_frame)
+    auto = track.get("automation") or {}
+    pan = _automation_curve(auto.get("pan"), float(track.get("pan", 0.0)), bar_s, len(block), start_frame)
+    out[pan >= 1.0, 0] = 0.0  # in float32 the panner leaves a trace there
+    out[pan <= -1.0, 1] = 0.0
+    return out
+
+
 def _track_past_end(
     root: Path, tid: str, track: dict[str, Any], bpm: float, bar_s: float, end_frame: int, use_cache: bool,
-    returns: dict[str, dict[str, Any]],
+    master: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
     src_path = project.resolve_song_asset(root, track["source"])
     etype = (track.get("engine") or {}).get("type", "audio" if track["kind"] == "stem" else "synth")
@@ -1217,46 +1271,54 @@ def _track_past_end(
                 tail, at = tail[take:], at + take
         if not frames:
             return {}
-        # The dry track and its returns meet in the master, so they are measured together.
+        # A plain track is measured as it would play: after its fader, with the master gain.
+        # Anything that can raise the level afterwards makes every signal count, however quiet:
+        # how far it is raised is not known before the mix is made. The track's own
+        # effects come before its fader and panner; without them, what those mute stays muted.
+        raised = _level_can_rise(track, master)
+        lift = 1.0 if raised else db_to_lin(_master_lift_db(master))
         peak = max(
-            float(np.max(np.abs(sum(_heard_tail(track, block, bar_s, end_frame + index * _TAIL_BLOCK, returns)))))
+            float(np.max(np.abs(
+                block if track.get("fx")
+                else _heard_tail(track, block, bar_s, end_frame + index * _TAIL_BLOCK) * lift
+            )))
             for index, block in blocks.items()
         )
-        return {tid: {
+        info = {
             "seconds_past_end": round(frames / S, 4),
-            "peak_dbfs": round(20.0 * math.log10(max(peak, 1e-12)), 2),
-        }}
+            # Rounded up, so a level just over a threshold still compares as over it.
+            "peak_dbfs": math.ceil(20.0 * math.log10(max(peak, 1e-12)) * 100) / 100,
+        }
+        if raised and peak > 0.0:
+            info["level_unknown"] = True
+        return {tid: info}
     if track["kind"] != "midi":
         return {}
     clips = track.get("clips")
-    past: list[list[int | None]] = []  # for each note, the clips that play it past the end
-    latest: dict[int | None, int] = {}
-    for on, off in _note_spans(etype, src_path, bpm):
-        stops: list[tuple[int | None, int]] = []
+    raised = _level_can_rise(track, master)
+    master_lift = _master_lift_db(master)
+    # A note may peak 12 dB over full scale, and panning adds up to 3 dB to one side.
+    quiet_db = AUDIBLE_DBFS - 15.0
+    notes = 0
+    for on, off in _note_spans(etype, src_path, bpm, track.get("engine") or {}):
+        stops: list[tuple[float, int, int]] = []  # clip gain, first frame, last frame
         if not clips:
-            stops.append((None, round(off * S)))
+            stops.append((0.0, round(on * S), round(off * S)))
         # A clip plays rendered seconds [trim_start_s, trim_end_s) from its start bar.
-        for index, clip in enumerate(clips or []):
+        for clip in clips or []:
             trim_s = float(clip.get("trim_start_s", 0.0))
             trim_e = clip.get("trim_end_s")
             lo, hi = max(on, trim_s), off if trim_e is None else min(off, float(trim_e))
             if hi > lo:
-                stops.append((index, round((float(clip.get("start_bar", 0.0)) * bar_s + hi - trim_s) * S)))
-        hit = [(index, stop) for index, stop in stops if stop > end_frame]
-        for index, stop in hit:
-            latest[index] = max(stop, latest.get(index, 0))
-        if hit:
-            past.append([index for index, _stop in hit])
-    # Effects and sends can lift a signal by any amount, so only a plain track's gain proves silence.
-    auto = track.get("automation") or {}
-    lifted = track.get("fx") or track.get("sends") or (auto.get("sends") if isinstance(auto, dict) else None)
-    audible = {
-        index for index, stop in latest.items()
-        if lifted or not _gain_silences(
-            track, bar_s, end_frame, stop, 0.0 if index is None else float(clips[index].get("gain_db", 0.0)),
+                at = float(clip.get("start_bar", 0.0)) * bar_s - trim_s
+                stops.append((float(clip.get("gain_db", 0.0)), round((at + lo) * S), round((at + hi) * S)))
+        notes += any(
+            stop > end_frame and (
+                raised
+                or _loudest_gain_db(track, bar_s, max(end_frame, start), stop) + clip_gain + master_lift > quiet_db
+            )
+            for clip_gain, start, stop in stops
         )
-    }
-    notes = sum(any(index in audible for index in indices) for indices in past)
     return {tid: {"notes_past_end": notes}} if notes else {}
 
 
@@ -1286,6 +1348,9 @@ def _track_cache_key(
         "engine_epoch": ENGINE_CACHE_EPOCH,
         "engine_source": _engine_source_hash(),
     }
+    if track["kind"] != "midi":
+        # A recording at another rate is converted by these two, as its source48 entry records.
+        payload["libraries"] = [np.__version__, scipy.__version__]
     if track.get("fx") or (track.get("engine") or {}).get("type") in PEDALBOARD_ENGINE_TYPES:
         # A chain and a hosted plug-in both render through pedalboard, and an
         # upgrade changes what they sound like, so an older stem is stale.
@@ -1319,6 +1384,16 @@ def _track_cache_key(
 
 CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 CACHE_COLD_S = 3600.0
+# Written into every cache file. Only a file that carries it is ever deleted.
+_CACHE_MARK = "pawmusic render cache"
+
+
+def _is_cache_entry(path: Path) -> bool:
+    try:
+        with sf.SoundFile(str(path)) as f:
+            return f.comment == _CACHE_MARK
+    except (OSError, sf.LibsndfileError):
+        return False
 
 
 def _prune_track_cache(
@@ -1326,35 +1401,47 @@ def _prune_track_cache(
     keep: set[str],
     max_bytes: int = CACHE_MAX_BYTES,
     min_age_s: float = CACHE_COLD_S,
+    sources: tuple[Path, ...] = (),
 ) -> list[str]:
     """Bound .paw_cache by deleting only stems no render can still need.
 
-    A stem is removable when this render did not reference it and it has not
-    been touched for min_age_s, so a concurrent render's fresh files and every
-    file of the current render are always kept. Nothing is deleted while the
-    folder fits in max_bytes.
+    A stem is removable when the engine marked it as its own, no track uses it
+    as a source, this render did not reference it and it has not been touched
+    for min_age_s, so a concurrent render's fresh files and every file of the
+    current render are always kept. Any other file stays. Nothing is deleted
+    while the engine's files fit in max_bytes.
     """
     try:
         entries = []
         for path in cache_dir.glob("*.wav"):
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
             st = path.stat()
-            entries.append((path, st.st_size, st.st_mtime))
+            entries.append((path, st.st_size, st.st_mtime, (st.st_dev, st.st_ino)))
     except OSError:
         return []
-    total = sum(size for _p, size, _m in entries)
-    if total <= max_bytes:
+    if sum(e[1] for e in entries) <= max_bytes:
         return []
+    entries = [e for e in entries if _is_cache_entry(e[0])]
+    total = sum(e[1] for e in entries)
     keep = {Path(name).name for name in keep}
     now = time.time()
-    removable = [e for e in entries if e[0].name not in keep and now - e[2] >= min_age_s]
+    used: set[tuple[int, int]] = set()
+    for source in sources:
+        try:
+            st = source.stat()
+        except OSError:
+            continue
+        used.add((st.st_dev, st.st_ino))
+    removable = [e for e in entries if e[0].name not in keep and now - e[2] >= min_age_s and e[3] not in used]
     removable.sort(key=lambda e: e[2])
     removed: list[str] = []
-    for path, size, _mtime in removable:
+    for path, size, mtime, _identity in removable:
         if total <= max_bytes:
             break
         try:
+            if path.stat().st_mtime != mtime:
+                continue  # written again since the scan
             path.unlink()
         except OSError:
             continue
@@ -1884,18 +1971,34 @@ def _freeze_wav_peak_timestamp(path: Path) -> None:
             pos += 8 + size + (size & 1)
 
 
-def _write_wav_atomic(path: Path, audio: np.ndarray) -> None:
+def _write_wav_atomic(path: Path, audio: np.ndarray, *, cache: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp.wav")
     os.close(fd)
     tmp = Path(tmp_name)
     try:
-        sf.write(str(tmp), audio, S, subtype="FLOAT")
+        if cache:
+            with sf.SoundFile(str(tmp), "w", S, 1 if audio.ndim == 1 else audio.shape[1], "FLOAT") as f:
+                f.comment = _CACHE_MARK
+                f.write(audio)
+        else:
+            sf.write(str(tmp), audio, S, subtype="FLOAT")
         _freeze_wav_peak_timestamp(tmp)
         os.replace(tmp, path)
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+
+
+def _cached_notes(path: Path) -> list[str] | None:
+    """The warnings kept beside a cached stem, or None when that file cannot be read."""
+    try:
+        notes = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return None
+    return notes if isinstance(notes, list) and all(isinstance(note, str) for note in notes) else None
 
 
 def _cached_raw_track(
@@ -1924,16 +2027,32 @@ def _cached_raw_track(
             raw, sr = sf.read(str(c_file), always_2d=True, dtype="float32")
         except sf.LibsndfileError:
             sr = 0  # an unreadable entry is rendered again below
-        if sr == S and raw.shape == (frames, 2) and np.isfinite(raw).all():
+        if (sr == S and raw.shape == (frames, 2) and np.isfinite(raw).all()
+                and _cached_notes(c_file.with_suffix(".warnings")) is not None):
             return raw, c_file.name, True
-    raw = _render_raw_track(
-        root, track, bpm, bar_s, frames, start_frame, timeline_frames,
-        vst_host_mode=host_mode, vst_host_timeout=host_timeout, loop_end=loop_end,
-        use_cache=use_cache,
-    )
+    with vst_host.collect_notes() as notes:
+        raw = _render_raw_track(
+            root, track, bpm, bar_s, frames, start_frame, timeline_frames,
+            vst_host_mode=host_mode, vst_host_timeout=host_timeout, loop_end=loop_end,
+            use_cache=use_cache,
+        )
     if raw.shape != (frames, 2):
         raise ValueError(f"Unexpected frame count or channels for track '{tid}'")
-    _write_wav_atomic(c_file, raw)
+    # Kept beside the audio, so that reading it from the cache repeats them. Written first and
+    # swapped in whole: a cached stem never has half a note, or one left from an earlier render.
+    said = c_file.with_suffix(".warnings")
+    if notes:
+        said.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(said.parent), prefix=f".{said.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(notes, out)
+            os.replace(tmp_name, said)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
+    else:
+        said.unlink(missing_ok=True)
+    _write_wav_atomic(c_file, raw, cache=True)
     return raw, c_file.name, False
 
 
@@ -1988,7 +2107,7 @@ def _range_sidechain_gain(
     if gain is None:
         # A silent key ducks nothing: a factor of exactly one.
         return np.zeros(frames, dtype=np.float32), {raw_name}
-    _write_wav_atomic(env_file, gain)
+    _write_wav_atomic(env_file, gain, cache=True)
     return np.ascontiguousarray(gain[start_frame : start_frame + frames]), {raw_name, env_file.name}
 
 
@@ -2064,7 +2183,7 @@ def _check_unchecked_render(root: Path, song: dict[str, Any], mix: dict[str, Any
     if played and (played.get("start_frame"), played.get("end_frame")) != (0, end_frame):
         return  # a range render was cut on request
     warnings = _cut_warnings(_content_past_end(
-        root, _sounding_tracks(song["tracks"]), bpm, bar_s, end_frame, returns=song.get("returns"),
+        root, _sounding_tracks(song["tracks"]), bpm, bar_s, end_frame, master=song.get("master"),
     ))
     if warnings:
         raise ValueError(
@@ -2177,6 +2296,7 @@ def render_song(
     *,
     final: bool = False,
     allow_truncation: bool = False,
+    refuse_cut: bool = True,
 ) -> dict[str, Any]:
     root = Path(song_dir).resolve()
     host_mode, host_source = vst_host.resolve_mode(vst_host_mode)
@@ -2297,10 +2417,10 @@ def render_song(
     warnings: list[str] = []
     if not loop_enabled and range_start_f == 0 and range_end_f == timeline_frames:
         truncated = _content_past_end(
-            root, _sounding_tracks(tracks), bpm, bar_s, timeline_frames, use_cache, song.get("returns"),
+            root, _sounding_tracks(tracks), bpm, bar_s, timeline_frames, use_cache, song.get("master"),
         )
         warnings = _cut_warnings(truncated)
-        if warnings and final and not allow_truncation:
+        if warnings and final and refuse_cut and not allow_truncation:
             raise ValueError(
                 "The song end would cut off audible material: " + "; ".join(warnings)
                 + f". The song is {bars} bars plus a {render_s - bars * bar_s:.2f} s tail. Raise bars, "
@@ -2384,7 +2504,11 @@ def render_song(
             track_errors[sc_key_id] = f"sidechain key over the whole song: {exc}"
             sidechain_cfg = None
 
-    _prune_track_cache(cache_dir, keep_cache)
+    reference = master_cfg.get("reference")
+    inputs = [t.get("source", "") for t in tracks.values()]
+    if isinstance(reference, dict):
+        inputs.append(reference.get("path") or "")
+    _prune_track_cache(cache_dir, keep_cache, sources=tuple(root / str(path) for path in inputs))
 
     if final and track_errors:
         raise ValueError(f"Cannot publish partial final render. Failed tracks: {', '.join(track_errors)}")
@@ -2626,7 +2750,11 @@ def render_song(
         "null_residual_max_abs": null_residual,
         "truncated": truncated,
         "truncation_accepted": allow_truncation or not warnings,
-        "warnings": warnings,
+        "warnings": warnings + [
+            f"Track '{tid}': {message}"
+            for tid, name in raw_files.items()
+            for message in _cached_notes((cache_dir / name).with_suffix(".warnings")) or []
+        ],
         "end_pad_256_max_abs": end_256_peak,
         "loop_seam": seam_info,
         "master_wav": str(master_wav),
@@ -3115,6 +3243,7 @@ def render_master_candidates(
             measure_loudness=False,
             master_override=None if index == 0 else entry["master"],
             final=True,
+            refuse_cut=False,  # ranking measures what plays; export of a cut render still refuses
         )
         master_path = Path(receipt["master_wav"])
         audio, sample_rate = sf.read(str(master_path), always_2d=True, dtype="float32")
@@ -3130,6 +3259,7 @@ def render_master_candidates(
                 "index": index,
                 "label": entry["label"],
                 "tag": candidate_tag,
+                "warnings": receipt["warnings"],
                 "master": copy.deepcopy(entry["master"]),
                 "master_wav": str(master_path),
                 "master_sha256": project.file_sha256(master_path),
