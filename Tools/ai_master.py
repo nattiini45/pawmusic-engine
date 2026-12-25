@@ -26,7 +26,7 @@ import shlex
 import shutil
 import signal
 import subprocess
-from child_process import open_child
+from child_process import open_child, system_tool
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -270,7 +270,7 @@ def _kill_tree(process, job=None) -> str:
         if status != "tree":
             try:
                 killer = open_child(
-                    ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                    [system_tool("taskkill.exe"), "/T", "/F", "/PID", str(process.pid)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
                 )

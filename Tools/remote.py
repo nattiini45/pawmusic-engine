@@ -90,7 +90,9 @@ def discover_worker(
     token: str | None = None,
     state_file: Path | None = None,
 ) -> tuple[str, str]:
-    if url and token:
+    if url is not None or token is not None:
+        if not url or not token:
+            raise ValueError("A worker address needs both a URL and a token. Nothing was sent.")
         return url.rstrip("/"), token
     env_url = os.environ.get("PAWMUSIC_REMOTE_URL", "").strip()
     env_tok = os.environ.get("PAWMUSIC_REMOTE_TOKEN", "").strip()
@@ -229,6 +231,9 @@ class RemoteClient:
 
 
 def _client_from_args(args: argparse.Namespace) -> RemoteClient:
+    url, tok = getattr(args, "url", None), getattr(args, "token", None)
+    if url is not None or tok is not None:
+        return RemoteClient(*discover_worker(url, tok), timeout=120.0)
     url, tok = discover_worker(state_file=args.state_file)
     if not (os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN")):
         st_path = Path(args.state_file) if args.state_file else (
@@ -853,7 +858,8 @@ def stop_colab_session(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     local_state = args.state_file or Path(os.environ.get("PAWMUSIC_WORKER_STATE") or DEFAULT_LOCAL_STATE)
-    direct = bool(os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN"))
+    given = getattr(args, "url", None) is not None or getattr(args, "token", None) is not None
+    direct = given or bool(os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN"))
     if direct and (args.session or args.state_file):
         raise ValueError("Choose a direct worker or a Colab session, not both")
     managed = not direct and local_state.is_file()

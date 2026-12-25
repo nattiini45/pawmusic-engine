@@ -2,6 +2,7 @@
 
 import os
 import subprocess as sp
+from pathlib import Path
 
 
 def _options(options):
@@ -18,6 +19,14 @@ def _options(options):
             flags |= sp.CREATE_NO_WINDOW
         options["creationflags"] = flags
     return options
+
+
+def system_tool(name):
+    """A Windows system program by full path: a bare name also finds a file of that name in the working folder."""
+    root = Path(os.environ.get("SystemRoot") or "")
+    if not (root.is_absolute() and (root / "System32" / name).is_file()):
+        root = Path("C:/Windows")
+    return str(root / "System32" / name)
 
 
 def run_child(*args, **kwargs):

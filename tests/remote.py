@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
+import contextlib
+import io
 import json
+import os
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import soundfile as sf
@@ -254,5 +261,197 @@ with tempfile.TemporaryDirectory() as tmp:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+# 4. Which worker a client uses. Two loopback stand-ins play "the address that was given" and "another
+# worker"; every child process (gdrive, ssh, colab) is recorded and none is started.
+GIVEN, OTHER = "given-worker-credential", "other-worker-credential"
+
+
+def _stand_in(seen: list) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append((self.path, self.headers.get("Authorization", "").removeprefix("Bearer ")))
+            body = json.dumps({"status": "shutting_down" if self.path == "/shutdown" else "running"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = _answer
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+@contextlib.contextmanager
+def _two_workers():
+    given_seen, other_seen, children, tunnels = [], [], [], []
+    given, given_url = _stand_in(given_seen)
+    other, other_url = _stand_in(other_seen)
+
+    def child(command, **kwargs):
+        children.append(list(command))
+        return sp.CompletedProcess(command, 0, "", "")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("PAWMUSIC_")}
+            default = Path(tmp) / "default_state.json"
+            with mock.patch.dict(os.environ, clean, clear=True), \
+                    mock.patch.object(remote, "DEFAULT_LOCAL_STATE", default), \
+                    mock.patch.object(remote, "run_child", child), \
+                    mock.patch.object(remote, "open_child", lambda *a, **k: children.append(a[0])), \
+                    mock.patch.object(remote, "_start_ssh_tunnel", lambda *a, **k: tunnels.append(a)), \
+                    mock.patch.object(remote, "_pick_free_port", lambda: other.server_address[1]):
+                yield argparse.Namespace(
+                    tmp=Path(tmp), default=default, given_url=given_url, other_url=other_url,
+                    given=given_seen, other=other_seen, children=children, tunnels=tunnels,
+                )
+    finally:
+        for server in (given, other):
+            server.shutdown()
+            server.server_close()
+
+
+def _write_state(path: Path, url: str, **extra) -> Path:
+    path.write_text(json.dumps({"status": "running", "url": url, "token": OTHER, **extra}), encoding="utf-8")
+    return path
+
+
+def _colab_state(path: Path, url: str) -> Path:
+    key = path.with_name("ssh_key")
+    key.write_text("not a real key", encoding="utf-8")
+    return _write_state(path, url, session="pawmusic", ssh_key=str(key), colab_bin="colab")
+
+
+def _uses_the_given_address(w, state_file: Path | None = None) -> None:
+    args = argparse.Namespace(url=w.given_url, token=GIVEN, state_file=state_file)
+    remote._client_from_args(args).health()
+    assert w.given == [("/health", GIVEN)], f"given worker got {w.given}"
+    assert not w.other and not w.tunnels and not w.children, (w.other, w.tunnels, w.children)
+
+
+def given_address_over_environment(w) -> None:
+    os.environ.update(PAWMUSIC_REMOTE_URL=w.other_url, PAWMUSIC_REMOTE_TOKEN=OTHER)
+    _uses_the_given_address(w)
+
+
+def given_address_over_state_files(w) -> None:
+    state = _write_state(w.tmp / "worker_state.json", w.other_url)
+    os.environ["PAWMUSIC_WORKER_STATE"] = str(state)
+    _write_state(w.default, w.other_url)
+    _uses_the_given_address(w, state)
+
+
+def given_address_over_running_colab_session(w) -> None:
+    _uses_the_given_address(w, _colab_state(w.default, w.other_url))
+
+
+def given_address_never_searches_drive(w) -> None:
+    _uses_the_given_address(w)
+
+
+def _refuses_half_an_address(w, **given) -> None:
+    os.environ.update(PAWMUSIC_REMOTE_URL=w.other_url, PAWMUSIC_REMOTE_TOKEN=OTHER)
+    state = _colab_state(w.default, w.other_url)
+    args = argparse.Namespace(**{"url": None, "token": None, "state_file": state, **given})
+    for call in (lambda: remote._client_from_args(args).health(), lambda: remote.discover_worker(**vars(args))):
+        assert "both a URL and a token" in str(_expect_raises(ValueError, call))
+    assert not w.given and not w.other and not w.tunnels and not w.children, (w.given, w.other, w.tunnels, w.children)
+
+
+def url_without_token_is_refused(w) -> None:
+    _refuses_half_an_address(w, url=w.given_url)
+
+
+def token_without_url_is_refused(w) -> None:
+    _refuses_half_an_address(w, token=GIVEN)
+
+
+def empty_token_is_refused(w) -> None:
+    _refuses_half_an_address(w, url=w.given_url, token="")
+
+
+def _cli(*argv: str) -> dict:
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        assert remote.main(list(argv)) == 0, out.getvalue()
+    return json.loads(out.getvalue())
+
+
+def command_line_status_and_stop(w) -> None:
+    state = _write_state(w.tmp / "worker_state.json", w.other_url)
+    assert _cli("--state-file", str(state), "status") == {"status": "running"}
+    assert _cli("--state-file", str(state), "stop")["stop_status"] == "stopped"
+    assert w.other == [("/health", OTHER), ("/shutdown", OTHER)], w.other
+    assert not w.children and not w.tunnels
+
+
+def command_line_status_and_stop_of_a_colab_session(w) -> None:
+    state = _colab_state(w.default, "http://127.0.0.1:9")
+    assert _cli("status") == {"status": "running"}
+    stopped = _cli("stop")
+    assert stopped["stop_status"] == "stopped" and stopped["status"] == "shutting_down", stopped
+    assert w.other == [("/health", OTHER), ("/shutdown", OTHER)], w.other
+    assert len(w.tunnels) == 2 and w.children == [["colab", "stop", "-s", "pawmusic"]], (w.tunnels, w.children)
+    assert "token" not in json.loads(state.read_text(encoding="utf-8"))
+
+
+def _stop(w, **given) -> dict:
+    state = _colab_state(w.default, w.other_url)
+    args = argparse.Namespace(**{"url": None, "token": None, "state_file": None, "session": None,
+                                 "colab_bin": "colab", "keep_vm": False, **given})
+    before = state.read_text(encoding="utf-8")
+    result = remote.stop_colab_session(args)
+    assert state.read_text(encoding="utf-8") == before, "the saved session's state changed"
+    assert not w.other and not w.tunnels and not w.children, (w.other, w.tunnels, w.children)
+    return result
+
+
+def stopping_a_given_worker_leaves_a_saved_session_alone(w) -> None:
+    for environment in (
+        {},
+        {"PAWMUSIC_WORKER_STATE": str(w.default)},
+        {"PAWMUSIC_REMOTE_URL": w.other_url, "PAWMUSIC_REMOTE_TOKEN": OTHER},
+    ):
+        for keep_vm in (False, True):
+            w.given.clear()
+            with mock.patch.dict(os.environ, environment):
+                result = _stop(w, url=w.given_url, token=GIVEN, keep_vm=keep_vm)
+            assert w.given == [("/shutdown", GIVEN)], w.given
+            assert result["session"] is None and result["status"] == "shutting_down", result
+
+
+def stopping_with_half_an_address_stops_nothing(w) -> None:
+    for half in ({"url": w.given_url}, {"token": GIVEN}):
+        result = _stop(w, **half)
+        assert not w.given and result["stop_status"] == "stop_failed", (w.given, result)
+        assert "both a URL and a token" in result["worker_shutdown_note"], result
+
+
+def stopping_a_given_worker_and_a_session_is_refused(w) -> None:
+    for also in ({"session": "pawmusic"}, {"state_file": w.default}):
+        _expect_raises(ValueError, _stop, w, url=w.given_url, token=GIVEN, **also)
+        assert not w.given and not w.other and not w.children, (w.given, w.other, w.children)
+
+
+failures = []
+for case in (
+    stopping_a_given_worker_leaves_a_saved_session_alone, stopping_with_half_an_address_stops_nothing,
+    stopping_a_given_worker_and_a_session_is_refused,
+    given_address_over_environment, given_address_over_state_files, given_address_over_running_colab_session,
+    given_address_never_searches_drive, url_without_token_is_refused, token_without_url_is_refused,
+    empty_token_is_refused, command_line_status_and_stop, command_line_status_and_stop_of_a_colab_session,
+):
+    try:
+        with _two_workers() as workers:
+            case(workers)
+    except (Exception, SystemExit) as exc:
+        failures.append(f"{case.__name__}: {type(exc).__name__}: {str(exc)[:200]}")
+assert not failures, "\n".join(failures)
 
 print("PASS remote")

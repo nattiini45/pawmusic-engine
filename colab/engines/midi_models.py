@@ -185,7 +185,9 @@ def _kill_tree(process: Any, job: Any = None) -> str:
                 status = "none"
         if status != "tree":
             try:
-                _run_hidden(["taskkill", "/T", "/F", "/PID", str(process.pid)])
+                # By full path: a bare name also finds a taskkill in the working folder.
+                root = os.environ.get("SystemRoot") or "C:\\Windows"
+                _run_hidden([os.path.join(root, "System32", "taskkill.exe"), "/T", "/F", "/PID", str(process.pid)])
                 status = "child"
             except OSError:
                 pass
