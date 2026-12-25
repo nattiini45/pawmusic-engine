@@ -858,7 +858,8 @@ def stop_colab_session(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     local_state = args.state_file or Path(os.environ.get("PAWMUSIC_WORKER_STATE") or DEFAULT_LOCAL_STATE)
-    direct = bool(os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN"))
+    given = getattr(args, "url", None) is not None or getattr(args, "token", None) is not None
+    direct = given or bool(os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN"))
     if direct and (args.session or args.state_file):
         raise ValueError("Choose a direct worker or a Colab session, not both")
     managed = not direct and local_state.is_file()

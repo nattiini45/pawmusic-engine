@@ -401,8 +401,48 @@ def command_line_status_and_stop_of_a_colab_session(w) -> None:
     assert "token" not in json.loads(state.read_text(encoding="utf-8"))
 
 
+def _stop(w, **given) -> dict:
+    state = _colab_state(w.default, w.other_url)
+    args = argparse.Namespace(**{"url": None, "token": None, "state_file": None, "session": None,
+                                 "colab_bin": "colab", "keep_vm": False, **given})
+    before = state.read_text(encoding="utf-8")
+    result = remote.stop_colab_session(args)
+    assert state.read_text(encoding="utf-8") == before, "the saved session's state changed"
+    assert not w.other and not w.tunnels and not w.children, (w.other, w.tunnels, w.children)
+    return result
+
+
+def stopping_a_given_worker_leaves_a_saved_session_alone(w) -> None:
+    for environment in (
+        {},
+        {"PAWMUSIC_WORKER_STATE": str(w.default)},
+        {"PAWMUSIC_REMOTE_URL": w.other_url, "PAWMUSIC_REMOTE_TOKEN": OTHER},
+    ):
+        for keep_vm in (False, True):
+            w.given.clear()
+            with mock.patch.dict(os.environ, environment):
+                result = _stop(w, url=w.given_url, token=GIVEN, keep_vm=keep_vm)
+            assert w.given == [("/shutdown", GIVEN)], w.given
+            assert result["session"] is None and result["status"] == "shutting_down", result
+
+
+def stopping_with_half_an_address_stops_nothing(w) -> None:
+    for half in ({"url": w.given_url}, {"token": GIVEN}):
+        result = _stop(w, **half)
+        assert not w.given and result["stop_status"] == "stop_failed", (w.given, result)
+        assert "both a URL and a token" in result["worker_shutdown_note"], result
+
+
+def stopping_a_given_worker_and_a_session_is_refused(w) -> None:
+    for also in ({"session": "pawmusic"}, {"state_file": w.default}):
+        _expect_raises(ValueError, _stop, w, url=w.given_url, token=GIVEN, **also)
+        assert not w.given and not w.other and not w.children, (w.given, w.other, w.children)
+
+
 failures = []
 for case in (
+    stopping_a_given_worker_leaves_a_saved_session_alone, stopping_with_half_an_address_stops_nothing,
+    stopping_a_given_worker_and_a_session_is_refused,
     given_address_over_environment, given_address_over_state_files, given_address_over_running_colab_session,
     given_address_never_searches_drive, url_without_token_is_refused, token_without_url_is_refused,
     empty_token_is_refused, command_line_status_and_stop, command_line_status_and_stop_of_a_colab_session,
