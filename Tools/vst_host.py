@@ -53,6 +53,7 @@ import subprocess as sp
 import sys
 import tempfile
 import plugin_paths
+from child_process import system_tool
 import time
 import warnings
 from contextlib import contextmanager
@@ -298,7 +299,7 @@ def _terminate_process_tree(proc: sp.Popen) -> None:
     if os.name == "nt":
         try:
             sp.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                [system_tool("taskkill.exe"), "/F", "/T", "/PID", str(proc.pid)],
                 stdout=sp.DEVNULL,
                 stderr=sp.DEVNULL,
                 creationflags=sp.CREATE_NO_WINDOW,
