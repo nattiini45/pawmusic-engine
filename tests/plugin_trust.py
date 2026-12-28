@@ -1,19 +1,25 @@
 """No native plug-ins are loaded. Fixtures are inert files, including in the host checks."""
 from pathlib import Path
+import hashlib
 import json
 import os
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "Tools"))
 import daw
 import perform
+import plugin_host
 import plugin_paths
 import project
 import vst_host
+
+HELPER = ROOT / "integrations/minimax-code/miniapp/node/pawmusic_helper.py"
 
 
 class Trust(unittest.TestCase):
@@ -68,7 +74,7 @@ class Trust(unittest.TestCase):
             for mode in ("in-process", "process"):
                 with self.assertRaisesRegex(ValueError, "trusted"):
                     daw._render_raw_track(root, track, 120, 2, 128, 0, 128, vst_host_mode=mode)
-        with patch("pedalboard.load_plugin") as load, patch.object(vst_host.sp, "Popen") as child:
+        with patch("plugin_host.load_plugin") as load, patch.object(vst_host.sp, "Popen") as child:
             with self.assertRaises(ValueError):
                 vst_host.run_vst3_track(engine, [], .1)
             with self.assertRaises(ValueError):
@@ -196,6 +202,148 @@ class Trust(unittest.TestCase):
             with self.subTest(case), self.assertRaises(ValueError):
                 perform.plugin_path({"vst_path": str(bad[case][0])})
 
+
+
+class SamePlugin(unittest.TestCase):
+    """Choosing the plug-in a track already plays keeps its saved sound and settings."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.good = self.root / "VST"
+        self.good.mkdir()
+        self.fake = self.good / "Fake.VST3"
+        self.other = self.good / "Other.VST3"
+        self.fake.write_text("inert", encoding="utf-8")
+        self.other.write_text("inert other", encoding="utf-8")
+        env = patch.dict(os.environ, {plugin_paths.SETTING: json.dumps([str(self.good)])})
+        env.start()
+        self.addCleanup(env.stop)
+        self.song = self.root / "song"
+        project.init_song(self.song, bars=1)
+        (self.song / "midi" / "lead.mid").write_bytes(b"fixture")
+        class_id = "0123456789ABCDEF" * 2
+        self.saved = plugin_host._preset(class_id, b"comp one", b"")
+        self.state = plugin_paths.make_state(self.saved, {"name": "Fake"}, {"gain_db": -6.0})
+        self.new_state = plugin_paths.make_state(plugin_host._preset(class_id, b"comp two", b""), {"name": "Fake"})
+        project.add_track(self.song, "lead", "midi", "midi/lead.mid", engine=self.engine())
+
+    def engine(self, path=None):
+        return {"type": "vst3", "path": str(path or self.fake), "params": {"gain_db": -6.0},
+                "state": self.state, "param_ids": {"gain_db": 0}}
+
+    def helper(self, cmd, args):
+        request, result = self.root / "request.json", self.root / "result.json"
+        result.unlink(missing_ok=True)
+        request.write_text(json.dumps({"cmd": cmd, "result": str(result),
+                                       "args": {"engine": str(ROOT), "song": str(self.song), **args}}),
+                           encoding="utf-8")
+        done = subprocess.run([sys.executable, "-B", str(HELPER), "--job", str(request)],
+                              capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        answer = json.loads(result.read_text(encoding="utf-8"))
+        self.assertTrue(answer["ok"], answer)
+        return answer["data"]
+
+    def assert_kept(self, before, path=None, tid="lead"):
+        self.assertEqual((self.song / "song.json").read_bytes(), before)
+        self.assertNotIn(b'"data"', (self.song / "song.json").read_bytes())
+        engine = project.load_song(self.song)["tracks"][tid]["engine"]
+        self.assertEqual(engine["state"]["sha256"], self.state["sha256"])
+        self.assertEqual(engine["state"]["bytes"], self.state["bytes"])
+        self.assertEqual(engine["params"], {"gain_db": -6.0})
+        self.assertEqual(engine["param_ids"], {"gain_db": 0})
+        self.assertEqual(engine["path"], str(path or self.fake))
+        held = self.song / "patches" / (self.state["sha256"] + ".vstpreset")
+        self.assertEqual(held.read_bytes(), self.saved)
+
+    def test_the_same_plug_in_keeps_its_sound_and_settings_for_every_path_form(self):
+        bundle = self.good / "Bundle.vst3"
+        if sys.platform == "darwin":
+            binary, inner = bundle / "Contents" / "MacOS" / "Bundle", bundle / "Contents" / "MacOS" / "Bundle.vst3"
+        else:
+            leaf = ".vst3" if os.name == "nt" else ".so"
+            folder = bundle / "Contents" / plugin_paths._bundle_arch()
+            binary = folder / ("Bundle" + leaf)
+            inner = binary if leaf == ".vst3" else folder / "Bundle.vst3"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"inert module")
+        if inner != binary:
+            inner.write_bytes(b"inert module")
+        relative = str(self.fake.relative_to(self.good))
+        cases = [
+            ("absolute", str(self.fake)),
+            ("dots", str(self.good / "." / self.fake.name)),
+            ("doubled", str(self.good) + ("\\" if os.name == "nt" else "//") + self.fake.name),
+        ]
+        if os.name == "nt":
+            cases.append(("slashes", str(self.fake).replace("\\", "/")))
+            cases.append(("case", str(self.fake).swapcase()))
+        cases.append(("relative", relative))
+        for name, value in cases:
+            with self.subTest(path=name):
+                before = (self.song / "song.json").read_bytes()
+                previous = os.getcwd()
+                if name == "relative":
+                    os.chdir(self.good)
+                try:
+                    answer = self.helper("track_engine", {"track": "lead", "type": "vst3", "path": value})
+                finally:
+                    os.chdir(previous)
+                self.assertTrue(answer["unchanged"], answer)
+                state = answer["track"]["engine"]["state"]
+                self.assertEqual(state["sha256"], self.state["sha256"])
+                self.assertEqual(state["bytes"], self.state["bytes"])
+                self.assertNotIn("data", state)
+                self.assert_kept(before)
+        for old, chosen in ((bundle, inner), (inner, bundle)):
+            with self.subTest(old=str(old), chosen=str(chosen)):
+                project.update_track(self.song, "lead", engine=self.engine(old))
+                self.assertEqual(project.load_song(self.song)["tracks"]["lead"]["engine"]["path"], str(old))
+                before = (self.song / "song.json").read_bytes()
+                answer = self.helper("track_engine", {"track": "lead", "type": "vst3", "path": str(chosen)})
+                self.assertTrue(answer["unchanged"], answer)
+                self.assert_kept(before, old)
+
+    def test_a_different_plug_in_starts_without_the_old_sound(self):
+        answer = self.helper("track_engine", {"track": "lead", "type": "vst3", "path": str(self.other)})
+        engine = project.load_song(self.song)["tracks"]["lead"]["engine"]
+        self.assertNotIn("state", engine)
+        self.assertEqual(engine["path"], str(self.other))
+        self.assertEqual(engine["params"], {})
+        self.assertFalse(answer["unchanged"])
+
+    def test_the_command_line_keeps_it_and_a_request_with_its_own_sound_or_preset_counts(self):
+        env = {**os.environ, plugin_paths.SETTING: json.dumps([str(self.good)])}
+
+        def cli(engine):
+            done = subprocess.run([sys.executable, "-B", str(ROOT / "Tools" / "project.py"), "update-track",
+                                   str(self.song), "--id", "lead", "--engine-json", json.dumps(engine)],
+                                  capture_output=True, text=True, timeout=300, env=env)
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+
+        before = (self.song / "song.json").read_bytes()
+        cli({"type": "vst3", "path": str(self.fake)})
+        self.assert_kept(before)
+        cli({"type": "vst3", "path": str(self.fake), "params": {"gain_db": -3.0}, "param_ids": {"gain_db": 7}})
+        engine = project.load_song(self.song)["tracks"]["lead"]["engine"]
+        self.assertEqual(engine["params"], {"gain_db": -3.0})
+        self.assertEqual(engine["param_ids"], {"gain_db": 7})
+        self.assertEqual(engine["state"]["sha256"], self.state["sha256"])
+        after_params = (self.song / "song.json").read_bytes()
+        cli({"type": "vst3", "path": str(self.fake)})
+        self.assertEqual((self.song / "song.json").read_bytes(), after_params, "choosing the same plug-in wrote the song")
+        cli({"type": "vst3", "path": str(self.fake), "state": self.new_state})
+        engine = project.load_song(self.song)["tracks"]["lead"]["engine"]
+        self.assertEqual(engine["state"]["sha256"], self.new_state["sha256"])
+        self.assertNotEqual(engine["state"]["sha256"], self.state["sha256"])
+        self.assertNotIn("params", engine, "a new sound does not inherit old overrides")
+        self.assertNotIn("param_ids", engine, "a new sound does not inherit old knob numbers")
+        cli({"type": "vst3", "path": str(self.fake), "preset": "Fresh"})
+        engine = project.load_song(self.song)["tracks"]["lead"]["engine"]
+        self.assertEqual(engine.get("preset"), "Fresh")
+        self.assertNotIn("state", engine)
 
 if __name__ == "__main__":
     unittest.main()

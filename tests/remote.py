@@ -191,14 +191,14 @@ with tempfile.TemporaryDirectory() as tmp:
             prompt="tight indie drum groove",
             engine="test-stub",
         )
-        stem_path = song_dir / "stems/live_drums.wav"
-        assert stem_path.is_file()
+        stem_path = song_dir / res_lego["track"]["source"]
+        assert stem_path.is_file() and stem_path.parent == song_dir / "recordings"
         assert res_lego["track"]["provenance"]["role"] == "lego"
         before_audio, sr = sf.read(str(stem_path), dtype="float32")
         assert sr == 48000 and len(before_audio) > 48000 * 4
 
         # Repaint: preserves outside window [1.0, 2.0] bit-identically!
-        remote.remote_repaint(
+        repainted = remote.remote_repaint(
             client,
             song_dir,
             track_id="live_drums",
@@ -207,7 +207,9 @@ with tempfile.TemporaryDirectory() as tmp:
             prompt="snare fill",
             engine="test-stub",
         )
-        after_audio, _ = sf.read(str(stem_path), dtype="float32")
+        painted_path = song_dir / repainted["track"]["source"]
+        assert painted_path != stem_path and np.array_equal(sf.read(str(stem_path), dtype="float32")[0], before_audio)
+        after_audio, _ = sf.read(str(painted_path), dtype="float32")
         assert np.array_equal(before_audio[: 48000], after_audio[: 48000])
         assert not np.array_equal(before_audio[48000:96000], after_audio[48000:96000])
         assert np.array_equal(before_audio[96000:], after_audio[96000:])
@@ -439,8 +441,26 @@ def stopping_a_given_worker_and_a_session_is_refused(w) -> None:
         assert not w.given and not w.other and not w.children, (w.given, w.other, w.children)
 
 
+def a_state_file_never_names_the_tunnel_program(w) -> None:
+    key = w.tmp / "ssh_key"
+    key.write_text("not a real key", encoding="utf-8")
+    _write_state(w.default, w.other_url, session="pawmusic", ssh_key=str(key), colab_bin=str(w.tmp / "made-up-program"))
+    assert _cli("status") == {"status": "running"}
+    assert [call[0] for call in w.tunnels] == ["colab"], w.tunnels
+    assert _cli("stop")["stop_status"] == "stopped"
+    assert w.children == [["colab", "stop", "-s", "pawmusic"]], w.children
+
+
+def a_state_file_cannot_add_to_the_tunnel_command(w) -> None:
+    _write_state(w.default, w.other_url, session="pawmusic", ssh_key='x"; touch made-up; "', colab_bin="colab")
+    args = argparse.Namespace(url=None, token=None, state_file=None)
+    assert "SSH key" in str(_expect_raises(ValueError, remote._client_from_args, args))
+    assert not w.tunnels and not w.children, (w.tunnels, w.children)
+
+
 failures = []
 for case in (
+    a_state_file_never_names_the_tunnel_program, a_state_file_cannot_add_to_the_tunnel_command,
     stopping_a_given_worker_leaves_a_saved_session_alone, stopping_with_half_an_address_stops_nothing,
     stopping_a_given_worker_and_a_session_is_refused,
     given_address_over_environment, given_address_over_state_files, given_address_over_running_colab_session,
@@ -453,5 +473,64 @@ for case in (
     except (Exception, SystemExit) as exc:
         failures.append(f"{case.__name__}: {type(exc).__name__}: {str(exc)[:200]}")
 assert not failures, "\n".join(failures)
+
+
+# 5. A dropped answer. The real worker runtime behind a handler that can close a connection instead of
+# answering, as a broken tunnel does: what was generated is fetched, and nothing is generated twice.
+def a_dropped_answer_does_not_lose_a_job() -> None:
+    import worker_server
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        runtime = worker_server.WorkerRuntime(
+            token="t", work_dir=folder / "work", nvme_dir=folder / "nvme", drive_dir=None,
+            policy="commercial", enable_test_engine=True,
+        )
+        drop = {"GET": 0, "POST": 0}
+
+        class Flaky(worker_server.make_handler(runtime)):
+            def _send_json(self, code, payload):
+                if self.path.startswith("/jobs") and drop[self.command]:
+                    drop[self.command] -= 1
+                    self.close_connection = True
+                    return
+                super()._send_json(code, payload)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Flaky)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            client = remote.RemoteClient(f"http://127.0.0.1:{server.server_address[1]}", "t", timeout=10.0)
+            client.pause_s = 0.01
+            song = folder / "Song"
+            project.init_song(song, name="Synthetic Harbour", bpm=120.0, bars=1)
+            made = lambda: len(runtime._jobs)
+
+            # Polls that go unanswered are asked again.
+            drop["GET"] = 3
+            first = remote.remote_generate(client, song, "one", "soft pad", duration=2.0, engine="test-stub")
+            assert made() == 1 and not drop["GET"] and first["track"]["source"].startswith("recordings/")
+            assert not list((song / ".paw_cache" / "remote").glob("*.json")), "an installed job is still noted"
+
+            # The worker goes away for longer than that: asking again fetches the same job.
+            drop["GET"] = remote.MAX_DROPPED
+            error = _expect_raises(ConnectionError, remote.remote_generate, client, song, "two", "low drone",
+                                   duration=2.0, engine="test-stub")
+            assert "not generated a second time" in str(error) and made() == 2
+            remote.remote_generate(client, song, "two", "low drone", duration=2.0, engine="test-stub")
+            assert made() == 2, "asking again generated a second time"
+
+            # The answer to the request itself is lost: the worker knows the request number.
+            drop["POST"] = 1
+            _expect_raises(Exception, remote.remote_generate, client, song, "three", "bell", duration=2.0, engine="test-stub")
+            assert made() == 3
+            remote.remote_generate(client, song, "three", "bell", duration=2.0, engine="test-stub")
+            assert made() == 3 and "three" in project.load_song(song)["tracks"]
+        finally:
+            server.shutdown()
+            server.server_close()
+            runtime._stop_event.set()
+
+
+a_dropped_answer_does_not_lose_a_job()
 
 print("PASS remote")

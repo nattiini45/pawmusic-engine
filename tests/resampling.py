@@ -298,10 +298,11 @@ class ImportTests(Fixture):
     def test_existing_take_is_not_overwritten(self):
         self.take(tones(96000, [1000]), 96000)
         src = self.tmp / "raw_96000.wav"
-        target = self.root / "takes" / "t96000.wav"
+        target, = (self.root / "recordings").glob("t96000-*.wav")
         before = target.read_bytes()
-        with self.assertRaises(FileExistsError):
-            ingest.import_audio(self.root, src, name="t96000")
+        sf.write(src, tones(96000, [2000]), 96000, subtype="FLOAT")
+        other = ingest.import_audio(self.root, src, name="t96000")
+        self.assertNotEqual(Path(other["file"]), target.resolve())
         self.assertEqual(target.read_bytes(), before)
 
 
