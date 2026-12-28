@@ -134,6 +134,7 @@ class WorkerRuntime:
         self._uploads: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._artifacts: dict[str, dict[str, Any]] = {}
+        self._requests: dict[str, str] = {}  # the client's request number -> job
         self._stop_event = threading.Event()
         self.server: ThreadingHTTPServer | None = None
 
@@ -256,6 +257,12 @@ class WorkerRuntime:
             allow_noncommercial=bool(body.get("allow_noncommercial", False)),
         )
 
+        # A client that lost the answer asks again with the same number and gets the job it already has.
+        request_id = str(body.get("request_id") or "")
+        with self._lock:
+            if request_id in self._requests:
+                return self._public_job(self._jobs[self._requests[request_id]])
+
         upload_ids = list(body.get("upload_ids") or [])
         upload_paths: list[Path] = []
         with self._lock:
@@ -280,6 +287,10 @@ class WorkerRuntime:
             "artifacts": [],
         }
         with self._lock:
+            if request_id:
+                if request_id in self._requests:
+                    return self._public_job(self._jobs[self._requests[request_id]])
+                self._requests[request_id] = job_id
             self._jobs[job_id] = job
         self._queue.put(job_id)
         return self._public_job(job)

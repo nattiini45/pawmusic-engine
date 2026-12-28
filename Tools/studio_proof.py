@@ -7,7 +7,6 @@ import tempfile
 import numpy as np
 import soundfile as sf
 import mido
-from pedalboard import Limiter
 
 import machines
 import perform
@@ -60,7 +59,7 @@ def prove():
     add("Strings", dry["Cello"], .09)
     notes = dict(Axle=35, Breaker=60, Cedar=59, Copper=58, Lark=72, Maple=61, Pipit=67, Walnut=35, Willow=70)
     for name in VOICES:
-        if perform.where(name) != plugin(name):
+        if perform.where(name) != plugin(name, None):
             raise ValueError("Wrong instrument: " + name)
         channel = 5 if name == "Cedar" else 0
         start = 1.15 if name == "Breaker" else .55
@@ -90,7 +89,9 @@ def prove():
     if error > 5e-5 or omitted < .01:
         raise ValueError(f"Failed session recall {error}, missing-track control {omitted}")
     # Diagnostic peak gain and limiter only. This is not a musical loudness target.
-    # Pedalboard's limiter can add makeup gain up to full scale. Keep headroom on both sides.
+    # The limiter can add makeup gain up to full scale. Keep headroom on both sides.
+    from classic_fx import Limiter
+
     guarded = Limiter(threshold_db=-2, release_ms=90)((mix * (.50 / abs(mix).max())).T.copy(), RATE).T
     if not np.isfinite(guarded).all() or not .01 < abs(guarded).max() < 1:
         raise ValueError("Invalid pre-export limiter output")

@@ -8,6 +8,8 @@ undo journal never change. Each save of a line appends one revision.
 """
 from __future__ import annotations
 
+import base64
+import copy
 import hashlib
 import inspect
 import json
@@ -22,6 +24,7 @@ import tempfile
 
 import project
 import plugin_paths
+import recordings
 from child_process import run_child
 
 SNAPSHOT_REFS = "refs/pawmusic/snapshots/"
@@ -52,19 +55,24 @@ def missing_instruments(song: dict) -> list[dict]:
     for tid, track in song["tracks"].items():
         spec = track.get("engine") or {}
         kind = spec.get("type")
-        if kind not in {"paw", "vst3", "sfz"} or track.get("kind") != "midi":
+        if kind not in {"paw", "vst3", "sfz", "strings"} or track.get("kind") != "midi":
             continue
         name = spec.get("name") or Path(spec.get("path") or "").stem or kind
         try:
             if kind == "paw":
                 import perform
-                available = plugin_paths.rack_file(name).is_file()
+                available = plugin_paths.rack_file(name, project.sound_of(song, spec)).is_file()
                 if spec.get("preset"):
                     perform.preset("instruments", spec["preset"])
+            elif kind == "strings":
+                import string_parts
+                string_parts.resolve(spec)
+                available = True
             else:
                 available = _plugin_available(spec.get("path"), kind)
-        except (OSError, ValueError, KeyError):
-            available = False
+        except (OSError, ValueError, KeyError) as error:
+            # A rebuild that setup has not added yet is not a missing instrument: the render says what to do.
+            available = type(error).__name__ == "SetupNeeded"
         if available:
             continue
         hints = (tid + " " + name).lower()
@@ -94,22 +102,40 @@ def list_versions(root: Path) -> list[dict]:
             for short, subject in (line.split("\t", 1) for line in log.splitlines())]
 
 
+def _recordings(track: dict) -> tuple[str, ...]:
+    """The files a track plays: its own and any its clips name."""
+    return (track["source"], *project.own_sources(track))
+
+
+def _moved_clips(track: dict, moved: dict[str, str]) -> None:
+    """Point the clips that name a recording at where it lies now, leaving the song read from untouched."""
+    if moved:
+        track["clips"] = [dict(clip, source=moved.get(clip["source"], clip["source"])) if clip.get("source") else clip
+                          for clip in track["clips"]]
+
+
 def _working_copy(root: Path, dest: Path, heard: list[str] | None = None):
     """Copy the song and what it reads. With ``heard``, a file only other tracks name may be missing."""
     original = (root / "song.json").read_bytes()
     song = json.loads(original)
-    sources = {track["source"] for track in song["tracks"].values()}
+    sources = {name for track in song["tracks"].values() for name in _recordings(track)}
     spare = set()
     if heard is not None:
-        spare = sources - {track["source"] for tid, track in song["tracks"].items() if tid in heard}
+        spare = sources - {name for tid, track in song["tracks"].items() if tid in heard for name in _recordings(track)}
     reference = (song.get("master", {}).get("reference") or {}).get("path")
     if reference and (not Path(reference).is_absolute() or Path(reference).resolve().is_relative_to(root)):
         sources.add(reference)
+    # A missing patch file fails the channel that needs it when it prints, not the whole copy.
+    sources.update(name for name in plugin_paths.patch_names(song) if (root / name).is_file())
     for name in sources:
         source = project.resolve_song_asset(root, name)
         if name in spare and not source.is_file():
             continue
-        target = project.resolve_song_asset(dest, source.relative_to(root).as_posix())
+        rel = source.relative_to(root).as_posix()
+        if recordings.owns(rel):
+            recordings.place(root, dest, {rel: None})  # never written, so it needs no second copy
+            continue
+        target = project.resolve_song_asset(dest, rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         if project.file_sha256(source) != project.file_sha256(target):
@@ -119,7 +145,8 @@ def _working_copy(root: Path, dest: Path, heard: list[str] | None = None):
     (dest / "song.json").write_bytes(original)
 
 
-def _unpack(root: Path, dest: Path, revision: str):
+def _unpack(root: Path, dest: Path, revision: str, heard: list[str] | None = None):
+    """With ``heard``, a recording only other tracks play is left out, so it may be missing."""
     archive = dest.parent / "version.tar"
     project._git(root, "archive", "--format=tar", f"--output={archive}", revision)
     with tarfile.open(archive, "r:") as tar:
@@ -128,6 +155,29 @@ def _unpack(root: Path, dest: Path, revision: str):
                 raise ValueError("A version cannot contain links or special files.")
             tar.extract(member, dest, filter="data")
     archive.unlink()
+    recordings.place(root, dest, _recordings_of(root, dest, heard))
+
+
+def _recordings_of(root: Path, dest: Path, heard: list[str] | None = None) -> dict[str, str | None]:
+    """The recordings an unpacked version needs from the song folder, with the hash each had when saved."""
+    def read(name: str) -> dict:
+        path = dest / name
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+    song = read(TRACK_SONG) or read("song.json")
+    wanted = {rel: None for rel in recordings.named(root.resolve(), song) if not (dest / rel).is_file()}
+    listed = {rel: entry["sha256"] for rel, entry in read(recordings.LIST).items()}
+    for row in (read(MANIFEST).get("sources") or {}).values():
+        listed.update({row["path"]: row["sha256"], **(row.get("clips") or {})})
+    wanted.update((rel, sha) for rel, sha in listed.items() if recordings.owns(rel) and not (dest / rel).is_file())
+    if heard is not None:
+        def played(mine: bool) -> set[str]:
+            tracks = {tid: t for tid, t in (song.get("tracks") or {}).items() if (tid in heard) == mine}
+            return set(recordings.named(root.resolve(), {"tracks": tracks}))
+
+        for rel in played(False) - played(True):
+            wanted.pop(rel, None)
+    return wanted
 
 
 def _rebase_legacy_paths(root: Path, dest: Path, song: dict) -> None:
@@ -217,8 +267,13 @@ def prepare(root: Path, ref: str) -> dict:
         project.require_song_repo(root)
         revision = project._git(root, "rev-parse", "--verify", ref + "^{commit}").stdout.strip()
         # The marker keeps a mix printed by an engine without the in-tune loop from being reused.
-        stored = json.loads(_blob(root, revision, "song.json"))
+        saved = _blob(root, revision, "song.json")
+        stored = json.loads(saved)
         marker = "-tuned-pluck" if any(map(project.is_tuned_pluck, stored["tracks"].values())) else ""
+        if b'"paw:' in saved:
+            import daw
+
+            marker += "-core" + daw._core_host().core_sha256()[:12]
         # A file the mix reads outside the song is part of the key, as it is for the panes.
         external = _external(root, stored)
         if external is not None:
@@ -369,8 +424,9 @@ def _git_bytes(root: Path, *args: str, data: bytes | None = None, index: Path | 
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
     options = {"input": data} if data is not None else {"stdin": sp.DEVNULL}
+    project.check_song_git(root)
     try:
-        cp = run_child(["git", "-C", str(root), "-c", "core.autocrlf=false", *args], capture_output=True,
+        cp = run_child(["git", "-C", str(root), *project.GIT_OPTIONS, *args], capture_output=True,
                        env=env, timeout=project.GIT_TIMEOUT_S, **options)
     except sp.TimeoutExpired:
         raise RuntimeError(f"git {args[0]} timed out") from None
@@ -411,11 +467,11 @@ def _identity(track: dict) -> str | None:
     return json.dumps([origin.get("origin"), origin.get("created_at")])
 
 
-def _dependencies(track: dict) -> str | None:
+def _dependencies(track: dict, song: dict) -> str | None:
     """Fingerprint installed instruments and effects. These live outside the song."""
     try:
         import daw
-        deps = daw._raw_dependencies(track)
+        deps = daw._raw_dependencies(track, song)
     except Exception:
         return None
     return hashlib.sha256(json.dumps(deps, sort_keys=True, default=str).encode()).hexdigest()
@@ -438,7 +494,8 @@ def _read_scope(root: Path, tracks: list[str]) -> tuple[dict, dict[str, bytes], 
     unknown = [tid for tid in tracks if tid not in song["tracks"]]
     if unknown:
         raise ValueError("Unknown track: " + ", ".join(unknown))
-    files: dict[str, bytes] = {}
+    files: dict[str, bytes | None] = {}
+    in_git = project._recordings_in_git(root)
     scope = {}
     for tid in tracks:
         track = dict(song["tracks"][tid])
@@ -454,10 +511,31 @@ def _read_scope(root: Path, tracks: list[str]) -> tuple[dict, dict[str, bytes], 
             track["source"] = rel
             if track.get("locked"):
                 track["lock_sha256"] = project.compute_track_lock_sha256(root, track)
-        files[rel] = source.read_bytes()
+        # A recording kept outside Git is named by hash in the snapshot, not stored in it.
+        files[rel] = None if recordings.owns(rel) and rel not in in_git else source.read_bytes()
+        moved = {}
+        for name in project.own_sources(track):
+            own = project.resolve_song_asset(root, name)
+            there = own.relative_to(root.resolve()).as_posix()
+            if there.split("/")[0] in _GENERATED or there in ("song.json", MANIFEST, TRACK_SONG):
+                raise ValueError(f"Copy generated audio to a source folder before snapshotting {tid}")
+            if not own.is_file():
+                raise FileNotFoundError(f"Track {tid} has a clip whose recording is missing")
+            files[there] = None if recordings.owns(there) and there not in in_git else own.read_bytes()
+            if there != name:
+                moved[name] = there
+        if moved:
+            _moved_clips(track, moved)
+            if track.get("locked"):
+                track["lock_sha256"] = project.compute_track_lock_sha256(root, track)
         scope[tid] = track
+    for name in plugin_paths.patch_names({**song, "tracks": scope}):
+        path = project.resolve_song_asset(root, name)
+        if path.is_file():
+            files[name] = path.read_bytes()
     if project.song_json_path(root).read_bytes() != raw or any(
-            project.resolve_song_asset(root, rel).read_bytes() != data for rel, data in files.items()):
+            project.resolve_song_asset(root, rel).read_bytes() != data
+            for rel, data in files.items() if data is not None):
         raise RuntimeError("The song changed while saving the snapshot. Retry.")
     def origin(track):
         source = track.get("restored_from") or track["source"]
@@ -488,16 +566,23 @@ def save_tracks(root: Path, tracks: list[str], message: str, name: str | None = 
     parent = tip.stdout.decode().strip() if tip.returncode == 0 else None
     revision = 1 + (int(_git_bytes(root, "rev-list", "--count", parent).stdout) if parent else 0)
     base = project._git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).stdout.strip() or None
+    def saved_sha(rel: str) -> str:
+        return recordings.digest(root, rel) if files[rel] is None else hashlib.sha256(files[rel]).hexdigest()
+
     manifest = {
         "format": MANIFEST_FORMAT, "line": line, "name": display, "revision": revision, "message": message,
         "created": project._now_iso(), "tracks": tracks, "base": base, "branch": project.current_branch(root),
-        "sources": {tid: {"path": t["source"], "sha256": hashlib.sha256(files[t["source"]]).hexdigest(),
-                          "identity": _identity(t), "dependencies": _dependencies(t), "shared": tid in shared}
+        "sources": {tid: {"path": t["source"], "sha256": saved_sha(t["source"]),
+                          "identity": _identity(t), "dependencies": _dependencies(t, reduced), "shared": tid in shared,
+                          **({"clips": {name: saved_sha(name) for name in project.own_sources(t)}} if project.own_sources(t) else {})}
                     for tid, t in reduced["tracks"].items()},
         "master_reference_dropped": dropped_reference,
     }
     entries = {TRACK_SONG: (json.dumps(reduced, indent=2) + "\n").encode(),
-               MANIFEST: (json.dumps(manifest, indent=2) + "\n").encode(), **files}
+               MANIFEST: (json.dumps(manifest, indent=2) + "\n").encode(),
+               **{rel: data for rel, data in files.items() if data is not None}}
+    if None in files.values():
+        recordings.ignore(root)
     store = project.resolve_song_asset(root, ".pawmusic/versions")
     store.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=store) as tmp:
@@ -562,10 +647,10 @@ def list_snapshots(root: Path) -> dict:
     return {"snapshots": items, "tracks": list(song["tracks"]), "branch": project.current_branch(root)}
 
 
-def _extract(root: Path, revision: str, dest: Path, scoped: bool) -> None:
+def _extract(root: Path, revision: str, dest: Path, scoped: bool, heard: list[str] | None = None) -> None:
     for path in ("midi", "stems", "takes", "renders"):
         (dest / path).mkdir(parents=True, exist_ok=True)
-    _unpack(root, dest, revision)
+    _unpack(root, dest, revision, heard)
     if scoped:
         (dest / TRACK_SONG).replace(dest / "song.json")
         (dest / MANIFEST).unlink()
@@ -661,6 +746,20 @@ def _overlay(root: Path, dest: Path, snap: Path, scope: list[str], commit8: str,
         place = project.resolve_song_asset(dest, rel)
         place.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, place)
+        moved = {}
+        for number, name in enumerate(project.own_sources(track), 1):
+            own = project.resolve_song_asset(snap, name)
+            moved[name] = f"takes/.compare-{commit8}/{tid}.clips/{number}{own.suffix}"
+            there = project.resolve_song_asset(dest, moved[name])
+            there.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(own, there)
+        _moved_clips(track, moved)
+        for name in plugin_paths.patch_names(track):
+            saved = project.resolve_song_asset(snap, name)
+            if saved.is_file():
+                there = project.resolve_song_asset(dest, name)
+                there.parent.mkdir(exist_ok=True)
+                shutil.copyfile(saved, there)
         track.update(id=target, source=rel)
         warnings += _drop_lost_sends(tid, track, returns)
         if track.get("locked"):
@@ -679,11 +778,12 @@ def _overlay(root: Path, dest: Path, snap: Path, scope: list[str], commit8: str,
 def _external(dest: Path, song: dict) -> list | None:
     """What a mix reads besides the song and its sources. None when it cannot be pinned down."""
     try:
+        import classic_fx
         import daw
 
         master = song.get("master") or {}
         chains = [bus.get("chain") for _name, bus in sorted((song.get("returns") or {}).items())]
-        deps = [daw._raw_dependencies(track) for _tid, track in sorted(song["tracks"].items())]
+        deps = [daw._raw_dependencies(track, song) for _tid, track in sorted(song["tracks"].items())]
         deps += [daw._raw_dependencies({"fx": chain}) for chain in [*chains, master.get("fx")] if chain]
         if any(item.get("dynamic_sfz") for item in deps):
             return None
@@ -693,14 +793,19 @@ def _external(dest: Path, song: dict) -> list | None:
             if not path.is_absolute():
                 path = project.resolve_song_asset(dest, reference)
             deps.append({"reference": project.file_sha256(path)})
-        return [deps, str(getattr(daw.pedalboard, "__version__", "unknown"))]
+        # The older effects and the master limiter are PawMusic's own; two of them run the installed FFmpeg.
+        used = [track.get("fx") for track in song["tracks"].values()] + chains + [master.get("fx")]
+        made_by = [classic_fx.source_hash()]
+        if any(stage["fx"] in classic_fx.FFMPEG_EFFECTS for chain in used if chain for stage in daw._built_in_stages(chain)):
+            made_by.append(classic_fx.ffmpeg_version())
+        return [deps, *made_by]
     except Exception:
         return None  # the render reports what is missing
 
 
 def _digest(dest: Path, external: list | None = None) -> str:
     song = json.loads((dest / "song.json").read_text(encoding="utf-8"))
-    sources = sorted({t["source"] for t in song["tracks"].values()})
+    sources = sorted({name for t in song["tracks"].values() for name in _recordings(t)})
     payload = [(dest / "song.json").read_bytes().decode("utf-8"),
                [(rel, project.file_sha256(project.resolve_song_asset(dest, rel))) for rel in sources]]
     tuned = sorted(tid for tid, t in song["tracks"].items() if project.is_tuned_pluck(t))
@@ -738,7 +843,7 @@ def prepare_pane(root: Path, ref: str, tracks: list[str] | None = None, context:
     with tempfile.TemporaryDirectory(dir=store) as tmp:
         snap = Path(tmp) / "snapshot"
         if revision:
-            _extract(root, revision, snap, manifest is not None)
+            _extract(root, revision, snap, manifest is not None, tracks)
         else:
             for path in ("midi", "stems", "takes", "renders"):
                 (snap / path).mkdir(parents=True, exist_ok=True)
@@ -752,7 +857,7 @@ def prepare_pane(root: Path, ref: str, tracks: list[str] | None = None, context:
         if manifest:
             for tid in scope:
                 recorded = (manifest.get("sources") or {}).get(tid, {}).get("dependencies")
-                if recorded and recorded != _dependencies(snap_song["tracks"][tid]):
+                if recorded and recorded != _dependencies(snap_song["tracks"][tid], snap_song):
                     warnings.append(f"{tid}: the installed instrument or effect changed since this snapshot")
         if context == "mix" and (manifest or tracks is not None) and revision:
             dest = Path(tmp) / "song"
@@ -805,6 +910,36 @@ def prepare_pane(root: Path, ref: str, tracks: list[str] | None = None, context:
     return entry
 
 
+def _restorable_blob(root: Path, revision: str, rel: str, manifest: dict | None, tid: str) -> bytes | None:
+    """A source as the version has it, or None for a recording kept outside Git that is still there."""
+    if not recordings.owns(rel) or _git_bytes(root, "cat-file", "-e", f"{revision}:{rel}", check=False).returncode == 0:
+        return _blob(root, revision, rel)
+    if manifest:
+        row = (manifest.get("sources") or {}).get(tid, {})
+        sha = (row.get("clips") or {}).get(rel) or row.get("sha256")
+    else:
+        sha = json.loads(_blob(root, revision, recordings.LIST)).get(rel, {}).get("sha256")
+    path = project.resolve_song_asset(root, rel)
+    if not path.is_file():
+        raise FileNotFoundError(f"Recording {path.name} is missing from this song's recordings folder. "
+                                "Copy it back and try again; nothing was changed.")
+    if sha and recordings.digest(root, rel) != sha:
+        raise ValueError(f"Recording {path.name} was changed by another program since this version was saved; "
+                         "nothing was changed.")
+    return None
+
+
+def _with_sounds(track: dict, patches: dict[str, bytes]) -> dict:
+    """A copy of a version's track with its saved plug-in sounds in it, as a lock is made over them."""
+    out = copy.deepcopy(track)
+    for holder in plugin_paths.holders(out):
+        sha256 = holder["state"].get("sha256")
+        saved = patches.get(plugin_paths.patch_name(sha256)) if isinstance(sha256, str) else None
+        if saved is not None:
+            holder["state"]["data"] = base64.b64encode(saved).decode("ascii")
+    return out
+
+
 @project._song_write
 def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
     """Bring chosen tracks back from any snapshot as one undoable edit. Nothing else changes."""
@@ -828,21 +963,62 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
         source_rel = track["source"]
         if Path(source_rel).is_absolute():
             source_rel = project.resolve_song_asset(root, source_rel).relative_to(root).as_posix()
-        data = _blob(root, revision, source_rel)
-        plan.append((tid, target, how, track, source_rel, data, existing))
+        data = _restorable_blob(root, revision, source_rel, manifest, tid)
+        patches = {}
+        for name in plugin_paths.patch_names(track):
+            here = project.resolve_song_asset(root, name)
+            held = here.read_bytes() if here.is_file() else None
+            if held is not None and plugin_paths.patch_name(hashlib.sha256(held).hexdigest()) == name:
+                patches[name] = held
+            elif not _git_bytes(root, "cat-file", "-e", f"{revision}:{name}", check=False).returncode:
+                patches[name] = _blob(root, revision, name)
+        takes = {name: _restorable_blob(root, revision, name, manifest, tid) for name in project.own_sources(track)}
+        plan.append((tid, target, how, track, source_rel, data, existing, patches, takes))
     scratch = project.resolve_song_asset(root, ".pawmusic")
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
-        for index, (tid, _, _, track, source_rel, data, _) in enumerate(plan):
+        for index, (tid, _, _, track, source_rel, data, _, patches, takes) in enumerate(plan):
             if track.get("locked"):
                 probe = Path(tmp) / str(index)  # never the track's name, which may be a path
-                project._write_bytes(project.resolve_song_asset(probe, source_rel), data)
-                if project.compute_track_lock_sha256(probe, track, source=source_rel) != track.get("lock_sha256"):
+                held = {source_rel: data, **takes}
+                if all(saved is None for saved in held.values()):
+                    probe = root  # recordings kept outside Git are checked where they are, and nothing is written there
+                else:
+                    for name, saved in held.items():
+                        if saved is None:
+                            recordings.link(root / name, project.resolve_song_asset(probe, name))
+                        else:
+                            project._write_bytes(project.resolve_song_asset(probe, name), saved)
+                sounded = _with_sounds(track, patches)
+                if project.compute_track_lock_sha256(probe, sounded, source=source_rel) != track.get("lock_sha256"):
                     raise ValueError(f"Locked track integrity check failed for {tid}")
     # Compared as files, not strings: two tracks can name one file in different ways.
     used = {tid: (root / t["source"]).resolve() for tid, t in current["tracks"].items()}
     writes, restored = {}, []
-    for tid, target, how, track, source_rel, data, existing in plan:
+
+    def beside(source_rel: str, data: bytes, folder: str) -> str:
+        """A free name in `folder` for a restored file, or one that already holds these bytes."""
+        stem, suffix = Path(source_rel).stem, Path(source_rel).suffix
+        n = 0
+        while True:
+            place = f"{folder}/{stem}-{revision[:8]}{'-' + str(n) if n else ''}{suffix}"
+            here = project.resolve_song_asset(root, place)
+            # Compared without case: on Windows those are one file.
+            taken = {str(path).casefold() for path in used.values()}
+            taken.update(str(project.resolve_song_asset(root, key)).casefold()
+                         for key in writes if isinstance(key, str))
+            if str(here).casefold() not in taken and (not here.exists() or here.read_bytes() == data):
+                break
+            n += 1
+        if not here.exists():
+            writes[place] = data
+        return place
+
+    for tid, target, how, track, source_rel, data, existing, patches, takes in plan:
+        for name, saved in patches.items():
+            there = project.resolve_song_asset(root, name)
+            if not there.is_file() or there.read_bytes() != saved:
+                writes[name] = saved
         place = source_rel
         here = project.resolve_song_asset(root, place)
         # Only a MIDI file may be rewritten where it is, as every MIDI edit does and undo
@@ -854,7 +1030,7 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
         mine = used.get(target) if existing is not None and existing.get("kind") == track.get("kind") else None
         in_place = (existing is not None and existing["source"] == place and existing.get("kind") == track.get("kind")
                     and owners == [target] and journaled)
-        if here.is_file() and here.read_bytes() == data:
+        if data is None or here.is_file() and here.read_bytes() == data:
             pass
         elif mine is not None and mine.is_file() and mine.read_bytes() == data:
             place = existing["source"]  # an earlier restore already put it there
@@ -863,21 +1039,14 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
                 midi_ops.refuse_unwritable(here, here.stat())
             writes[place] = data
         else:
-            stem, suffix = Path(source_rel).stem, Path(source_rel).suffix
-            folder = "midi" if track.get("kind") == "midi" else f"takes/restored/{revision[:8]}"
-            n = 0
-            while True:
-                place = f"{folder}/{stem}-{revision[:8]}{'-' + str(n) if n else ''}{suffix}"
-                here = project.resolve_song_asset(root, place)
-                # Compared without case: on Windows those are one file.
-                taken = {str(path).casefold() for path in used.values()}
-                taken.update(str(project.resolve_song_asset(root, key)).casefold()
-                             for key in writes if isinstance(key, str))
-                if str(here).casefold() not in taken and (not here.exists() or here.read_bytes() == data):
-                    break
-                n += 1
-            if not here.exists():
-                writes[place] = data
+            place = beside(source_rel, data, "midi" if track.get("kind") == "midi" else f"takes/restored/{revision[:8]}")
+        # A clip's recording is never written over either.
+        moved = {}
+        for name, saved in takes.items():
+            held = project.resolve_song_asset(root, name)
+            if saved is not None and not (held.is_file() and held.read_bytes() == saved):
+                moved[name] = beside(name, saved, f"takes/restored/{revision[:8]}")
+        _moved_clips(track, moved)
         restored.append({"track": target, "from": tid, "match": how, "source": place})
         if place != source_rel:
             track["restored_from"] = track.get("restored_from") or source_rel
@@ -904,7 +1073,8 @@ def restore_scope(root: Path, ref: str, tracks: list[str]) -> dict:
                 song["tracks"][key[1]] = track
         project.save_song(root, song)
     # Restoring what is already there records no step, so Undo would reach the edit before it.
-    changed = any(isinstance(key, str) for key in writes) or project.song_json_path(root).read_bytes() != before
+    # A patch file put back is not part of the song Undo steps through.
+    changed = any(isinstance(key, str) and not key.startswith(plugin_paths.PATCHES + "/") for key in writes) or project.song_json_path(root).read_bytes() != before
     return {"restored": restored, "commit": revision[:8], "label": label, "undo": changed, "warnings": warnings}
 
 
@@ -962,7 +1132,7 @@ def at_tempo(root: Path, entry: dict, bpm: float) -> dict:
             digest = project.file_sha256(tmp)
             target = project.resolve_song_asset(root, f".pawmusic/objects/{digest}.wav")
             target.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(tmp, target)
+            project.publish(tmp, target)
         finally:
             tmp.unlink(missing_ok=True)
         # Stretching moves peaks and loudness, so both are read from what will be heard.

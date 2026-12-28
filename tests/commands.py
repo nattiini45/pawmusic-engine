@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
 import commands
 
 EXPECTED = {
-    "studio": "plan install check prove",
+    "studio": "plan install check prove back",
     "project": ("init status memory add-track update-track remove-track lock unlock verify-locks "
                 "set-tempo snapshot branch checkout branches log set-sections undo redo restore-snapshot"),
     "midi": "inspect from-json to-json transpose slice rearrange split merge quantize humanize validate abc-to-midi",

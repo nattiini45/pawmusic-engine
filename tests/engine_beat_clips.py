@@ -3,6 +3,7 @@
 Drives the real project and DAW commands on rendered files: no mocks.
 """
 import contextlib
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -432,6 +433,27 @@ class BeatClipTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "late"):
             self.render("late note")
 
+    @unittest.skipUnless(importlib.util.find_spec("clip_audio"), "this copy of the engine doesn't include edited clips")
+    def test_an_edited_clip_that_is_cut_is_measured_through_effects_and_sends(self):
+        boost = [{"fx": "Gain", "gain_db": 40}]
+        self.cut_take(4, level=10 ** (-70 / 20))
+        self.add_drums()
+        cli(project, "update-track", self.song, "--id", "drums", "--clips-json", json.dumps([{"start_bar": 0, "edit": 1}]))
+        self.assertEqual(self.render("quiet")[0]["warnings"], [])
+        song = project.load_song(self.song)
+        song["tracks"]["drums"]["fx"] = boost
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("lifted audio")
+        del song["tracks"]["drums"]["fx"]
+        song["tracks"]["drums"]["sends"] = {"room": 0.0}
+        project.save_song(self.song, song)
+        self.assertEqual(self.render("quiet send")[0]["warnings"], [])
+        song["returns"]["room"] = {"chain": boost, "gain_db": 0.0}
+        project.save_song(self.song, song)
+        with self.assertRaisesRegex(ValueError, "drums"):
+            self.render("lifted send")
+
     def test_a_cut_is_measured_with_its_returns_added(self):
         self.cut_take(4, level=10 ** (-63 / 20))
         self.add_drums()
@@ -631,6 +653,20 @@ class TempoMapTests(unittest.TestCase):
         for steps in ([(1, 120)], [(0, 120), (0, 100)], [(0, 0)]):
             with self.assertRaises(ValueError):
                 timing.TempoMap(steps)
+
+    def test_an_unedited_clip_is_warped_on_the_tempo_maps_own_anchors(self):
+        # Recorded at half the song's tempo, every second sample lands between two: rounding the
+        # anchors moved a slice of a song that used none of the clip edits.
+        audio = (np.random.default_rng(3).standard_normal((3 * S, 2)) * 0.3).astype(np.float32)
+        tempo = timing.TempoMap.constant(166.0)
+        info = {"timebase": "beats", "source_bpm": 83.0, "warp_mode": "slices", "tempo": tempo, "bpm": 166.0}
+        placed = daw._place_clips(audio, [{"start_bar": 1.0, "trim_start_s": 0.466}], 240.0 / 166.0, 10 * S, 0, info)
+        seg = audio[int(round(0.466 * S)):]
+        beat = 240.0 / 166.0 * 166.0 / 60.0
+        end = beat + len(seg) * 83.0 / (60.0 * S)
+        out = timing.warp(seg, [0.0, len(seg)], [0.0, (tempo.seconds_at(end) - tempo.seconds_at(beat)) * S], S, "slices")
+        at = int(round(240.0 / 166.0 * S))
+        np.testing.assert_array_equal(placed[at:at + len(out)], out)
 
     def test_warp_across_a_tempo_step_lands_every_hit(self):
         take = np.zeros((int(32 * 0.6 * S) + S, 2), np.float32)

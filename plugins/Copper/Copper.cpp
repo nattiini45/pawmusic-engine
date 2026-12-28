@@ -29,6 +29,7 @@ struct Stage {float z=0;float lp(float x,float k){return z+=k*(x-z);}float hp(fl
 struct Rig {
  Stage hp,pre,inter,post,aa1,aa2,aa3,tone,bass,dc,tail;
  float ring[128]={},env=0,prev=0,ic1=0,ic2=0,level=0,foot=.3f,delay[96000]={};int ptr=0,tap=0;
+ float tapL=.47368421f,tapR=.31578947f; // seconds back of the two repeats
  float process(float x,float sr,float drive,float wah,float tread,float colour,float space,float *right){
   const float dt=1/sr; x=hp.hp(x,390*dt);
   // Attack-aware pedal sweep. Topology-preserving state-variable filter before the preamp.
@@ -50,15 +51,16 @@ struct Rig {
   a=dc.hp(a,365*dt);a+=.18f*bass.lp(a,1300*dt);a=tone.lp(a,1-std::exp(-(15400+27600*colour)*dt));
   // Dark, asymmetric stereo repeats; the companion rack adds the long room.
   auto readTap=[&](float t){return delay[(tap+96000-std::min(95999,int(t*sr)))%96000];};
-  float l=readTap(.47368421f),r=readTap(.31578947f);delay[tap]=tail.lp(a+.31f*l,1-std::exp(-14400*dt));tap=(tap+1)%96000;
+  float l=readTap(tapL),r=readTap(tapR);delay[tap]=tail.lp(a+.31f*l,1-std::exp(-14400*dt));tap=(tap+1)%96000;
   *right=.79f*sat(a+space*(.38f*r+.11f*l));return .79f*sat(a+space*(.46f*l+.07f*r));
  }
 };
 }
 START_NAMESPACE_DISTRHO
 class Copper final:public Plugin {
- enum {Drive,Wah,Pedal,Colour,Feel,Space,Direct,Output,Count};
- const float defaults[Count]={.52f,.42f,.42f,.52f,.83f,.34f,0,.68f};float par[Count];
+ // Echo: 0 the fixed repeat times; 1 dotted eighth and eighth, 2 quarter and dotted eighth of the host's tempo.
+ enum {Drive,Wah,Pedal,Colour,Feel,Space,Direct,Output,Echo,Count};
+ const float defaults[Count]={.52f,.42f,.42f,.52f,.83f,.34f,0,.68f,0};float par[Count];
  Voice v[6];int current=-1;unsigned seq[128]={};Rig rig;float bend=0,target=0;
  void note(int key,int vel){
   if(key<35||key>87)return;int prev=key;bool slur=false;
@@ -81,13 +83,20 @@ public:
  const char*getLicense()const override{return "Local instrument; DI CC0; DPF ISC; cabinet MIT";}
  uint32_t getVersion()const override{return d_version(1,0,0);}
  void initParameter(uint32_t i,Parameter& p)override{
-  const char*names[]={"Drive","Wah","Pedal","Colour","Feel","Space","Direct","Output"};const char*syms[]={"drive","wah","pedal","colour","feel","space","direct","output"};p.name=names[i];p.symbol=syms[i];p.hints=kParameterIsAutomatable;p.ranges.min=0;p.ranges.max=1;p.ranges.def=defaults[i];
+  const char*names[]={"Drive","Wah","Pedal","Colour","Feel","Space","Direct","Output","Echo"};const char*syms[]={"drive","wah","pedal","colour","feel","space","direct","output","echo"};p.name=names[i];p.symbol=syms[i];p.hints=kParameterIsAutomatable;p.ranges.min=0;p.ranges.max=1;p.ranges.def=defaults[i];
+  if(i==Echo){p.ranges.max=2;p.hints|=kParameterIsInteger;}
  }
  float getParameterValue(uint32_t i)const override{return par[i];}
- void setParameterValue(uint32_t i,float x) override{if(i<Count)par[i]=unit(x);}
+ void setParameterValue(uint32_t i,float x) override{if(i<Count)par[i]=i==Echo?std::max(0.f,std::min(2.f,std::round(x))):unit(x);}
  void activate()override{current=-1;for(auto& z:v)z=Voice{};std::fill(seq,seq+128,0);bend=target=0;rig=Rig{};}
  void run(const float**,float**out,uint32_t frames,const MidiEvent*ev,uint32_t num)override{
   const float sr=std::max(16000.f,float(getSampleRate())),dt=1/sr;uint32_t j=0;
+  float tapL=.47368421f,tapR=.31578947f;
+  if(par[Echo]>0){const TimePosition& tp=getTimePosition();if(tp.bbt.valid&&tp.bbt.beatsPerMinute>0){
+   const float quarter=float(60.0/tp.bbt.beatsPerMinute),longer=par[Echo]>1?1.f:.75f;
+   // The delay line holds two seconds.
+   tapL=std::min(1.9f,longer*quarter);tapR=std::min(1.9f,(longer-.25f)*quarter);}}
+  rig.tapL=tapL;rig.tapR=tapR;
   for(uint32_t i=0;i<frames;i++){
    while(j<num&&ev[j].frame<=i)event(ev[j++]);float x=0;bend+=(target-bend)*dt*515;
    for(auto& z:v)x+=z.play(dt,bend,par[Feel]);float right,left=rig.process(x,sr,par[Drive],par[Wah],par[Pedal],par[Colour],par[Space],&right);

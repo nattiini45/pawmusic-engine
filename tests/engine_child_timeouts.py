@@ -27,6 +27,7 @@ class ChildTimeoutTests(unittest.TestCase):
         return sp.run([sys.executable, "-c", "import time; time.sleep(20)"], **kw)
 
     def test_git_call_is_bounded(self):
+        (self.root / ".git").mkdir()
         with patch.object(project, "run_child", self.fake_child), patch.object(project, "GIT_TIMEOUT_S", 1.0):
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 project._git(self.root, "status")
