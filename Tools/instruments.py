@@ -12,7 +12,7 @@ import shutil
 from child_process import run_child
 import sys
 
-from layout import ROOT, D, plugin
+from layout import ROOT, D, plugin, source_fingerprint
 from restore import json, lock, verify
 
 OLD = {"Flint": "sg", "Copper": "picks"}  # bank built inside the build folder
@@ -62,6 +62,8 @@ if args.action == "build":
         recipe = hashlib.sha256(b"".join(path.read_bytes() for path in inputs)).hexdigest()[:8]
         where = out / ("%s.bank-%s" % (name, recipe))
 
+    built_from = source_fingerprint(name)  # before compiling: an edit made during the build is not in it
+
     def run(*cmd, cwd=folder, timeout=140):
         run_child(cmd, cwd=cwd, check=True, timeout=timeout)
 
@@ -102,6 +104,8 @@ if args.action == "build":
         "-O3",
         "-static",
         "-shared",
+        "-Wl,--no-insert-timestamp",  # with these two, the same source and compiler give the same file
+        "-Wl,--disable-auto-image-base",  # which would otherwise follow the output folder's name
         name + ".cpp",
         "dpf.o",
         where / (bank + ".o"),
@@ -116,7 +120,7 @@ if args.action == "build":
         timeout=900,
     )
     probe(binary)
-    mark.write_text(json.dumps(dict(folder=folder.name, bank=where.name)), encoding="utf-8")
+    mark.write_text(json.dumps(dict(folder=folder.name, bank=where.name, sources=built_from)), encoding="utf-8")
     print("built", binary)
 elif args.action == "install":
     home = D / name
@@ -133,5 +137,6 @@ elif args.action == "install":
     probe(binary)
     print("installed", binary)
 else:
-    probe(binary)
+    newest = plugin(name, None)
+    probe(newest if newest.is_file() else binary)
 print("PASS", name, args.action)

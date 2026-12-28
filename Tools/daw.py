@@ -2,40 +2,55 @@
 
 Renders canonical ``song.json`` projects (MIDI + direct audio stems + parallel
 returns + breakpoint automation + sidechain + loop seams) using pure DSP synths,
-PawMusic VST3/SFZ instruments, and Pedalboard FX — with content-addressed track
+PawMusic VST3/SFZ instruments, and built-in FX — with content-addressed track
 caching, lock verification, 24-bit FLAC mastering, and render receipts.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import contextvars
 import copy
+from dataclasses import dataclass
+import dataclasses
 import hashlib
+from itertools import islice
 import json
 import math
 import os
+import platform
 import re
 import shutil
+import sys
 from child_process import run_child
 import tempfile
 import time
 import types
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
+import classic_fx
 import compare
 import mido
 import midi_ops
 import numpy as np
-import pedalboard
+import plugin_host
 import plugin_paths
+import plugin_print
+import processed
 import project
 import resampling
+import running_code
 import scipy
+import scratch
 import soundfile as sf
+import storage
 import timing
 import vst_host
 from scipy import fft as sp_fft, ndimage, signal
@@ -49,9 +64,14 @@ FX_BLOCK = 64
 # this automatically; the epoch stays as an explicit override.
 ENGINE_CACHE_EPOCH = 1
 
-# Engine types whose stem is rendered through a plug-in that pedalboard loads:
+# Engine types whose stem is rendered through a hosted plug-in (plugin_host):
 # vst3 (daw.py and vst_host.py), paw (perform.play) and guitar (guitar.print_lead).
-PEDALBOARD_ENGINE_TYPES = ("vst3", "paw", "guitar")
+HOSTED_ENGINE_TYPES = ("vst3", "paw", "guitar")
+
+
+def _chain_has(chain: Any, *keys: str) -> bool:
+    """Whether a track's effect chain (stages, or a chain name) may use one of these stage kinds."""
+    return isinstance(chain, str) or any(isinstance(stage, dict) and any(k in stage for k in keys) for stage in chain)
 
 # Tests point this at a copy of the sources to prove the fingerprint is content.
 _ENGINE_SOURCE_DIR: Path | None = None
@@ -115,7 +135,8 @@ def _engine_source_files() -> list[Path]:
     queue = [folder / "daw.py"]
     while queue:
         path = queue.pop()
-        if path in seen or not path.is_file():
+        # storage.py only keeps and returns finished files; it makes no sound.
+        if path in seen or not path.is_file() or path.name == "storage.py":
             continue
         seen.add(path)
         data = _read_source(path)
@@ -216,11 +237,18 @@ def _engine_source_hash() -> str:
     """Fingerprint the stem-producing code, so an edit invalidates cached stems.
 
     This is the guard that cannot be forgotten: it needs no version bump, and a
-    module newly imported by daw.py is covered without touching a list. The
-    digest is memoised on the folder signature, so a steady render pays only for
-    the stat of the module folder.
+    module newly imported by daw.py is covered without touching a list. It is taken
+    once, when this module is loaded: a process that stays open while PawMusic is
+    updated keeps rendering with the code it loaded, and must say so in its keys.
+    _ENGINE_SOURCE_DIR names another folder, which is read as it is now.
     """
-    folder = _ENGINE_SOURCE_DIR or Path(__file__).resolve().parent
+    if _ENGINE_SOURCE_DIR is None:
+        return _LOADED_SOURCE_HASH
+    return _folder_source_hash(_ENGINE_SOURCE_DIR)
+
+
+def _folder_source_hash(folder: Path) -> str:
+    """The digest of a module folder, memoised on its signature."""
     signature = _engine_source_signature(folder)
     cached = _ENGINE_SOURCE_CACHE.get(str(folder))
     if signature is not None and cached and cached[0] == signature:
@@ -247,6 +275,9 @@ def _engine_source_hash() -> str:
     if signature is not None and not unreadable:
         _ENGINE_SOURCE_CACHE[str(folder)] = (signature, result)
     return result
+
+
+_LOADED_SOURCE_HASH = _folder_source_hash(Path(__file__).resolve().parent)
 
 BUILTIN_CHAINS: dict[str, list[dict[str, Any]]] = {
     "builtin:room": [
@@ -300,6 +331,33 @@ def _apply_fade(buf: np.ndarray, fade_in_s: float, fade_out_s: float) -> np.ndar
 def _drum_hit_s(pitch: int) -> float:
     """How long a built-in drum hit sounds, whatever the length of its note."""
     return 0.65 if pitch in (46, 49, 57) else 0.35
+
+
+def _instrument_song(song_dir: Path) -> dict[str, Any]:
+    """The song a track is rendered from: the saved one, or the one a host holds in memory."""
+    try:
+        import native_tools
+    except ImportError:
+        load = project.load_song
+    else:
+        load = native_tools.current_song
+    try:
+        return load(song_dir)
+    except FileNotFoundError:
+        return {}
+
+
+def _current_instrument(song_dir: Path, engine: dict[str, Any]) -> bool:
+    """Whether a track's instrument plays its current version. A built-in one plays it in the sound core;
+    a copy of the engine without the core keeps the version here."""
+    if not project.has_versions(engine):
+        return False
+    if engine.get("type") != "paw":
+        try:
+            import core_host  # noqa: F401
+        except ImportError:
+            return False
+    return project.current_instrument(_instrument_song(song_dir), engine)
 
 
 def _release_s(synth_name: str, params: dict[str, Any]) -> float:
@@ -581,11 +639,8 @@ def _load_audio_stereo_48k(path: Path, cache_dir: Path | None = None) -> np.ndar
             key = "\0".join((digest, _engine_source_hash(), scipy.__version__, np.__version__))
             cached = cache_dir / f"source48_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}.wav"
             if cached.is_file():
-                try:
-                    x, sr = sf.read(str(cached), always_2d=True, dtype="float32")
-                except sf.LibsndfileError:
-                    sr = 0  # an unreadable entry is converted again below
-                if sr == S and x.shape == (expected, 2) and np.isfinite(x).all():
+                x = _read_cache(cached)  # a damaged entry is converted again below
+                if x is not None and x.shape == (expected, 2) and np.isfinite(x).all():
                     try:
                         os.utime(cached)
                     except OSError:
@@ -606,7 +661,7 @@ def _load_audio_stereo_48k(path: Path, cache_dir: Path | None = None) -> np.ndar
         x = np.repeat(x, 2, axis=1)
     elif x.shape[1] > 2:
         x = x[:, :2]
-    if cached is not None:
+    if cached is not None and not running_code.changed():
         _write_wav_atomic(cached, x, cache=True)
     return x
 
@@ -623,6 +678,58 @@ def _convert_stereo_48k(f: sf.SoundFile) -> np.ndarray:
         out[at : at + len(y)] = y
         at += len(y)
     return out[:at]
+
+
+# Formats soundfile seeks in to the exact sample.
+_SEEKABLE = ("WAV", "WAVEX", "RF64", "W64", "FLAC", "AIFF")
+
+
+class _Excerpts:
+    """A clip's own recording, of which only the stretches a clip plays are read. It answers len()
+    and slicing like the (frames, 2) array `_load_audio_stereo_48k` gives, with the same samples."""
+
+    def __init__(self, path: Path, cache_dir: Path | None):
+        self.path, self.cache_dir = path, cache_dir
+        info = sf.info(str(path))
+        self._direct = info.samplerate == S and info.format in _SEEKABLE
+        self._whole = None if self._direct else _load_audio_stereo_48k(path, cache_dir)
+        self.frames = info.frames if self._direct else len(self._whole)
+
+    def __len__(self) -> int:
+        return self.frames
+
+    def whole(self) -> np.ndarray:
+        """All of it, for what works on the whole recording (a repair)."""
+        return self._whole if self._whole is not None else _load_audio_stereo_48k(self.path, self.cache_dir)
+
+    def __getitem__(self, span: slice) -> np.ndarray:
+        if self._whole is not None:
+            return self._whole[span]
+        first, stop, _ = span.indices(self.frames)
+        with sf.SoundFile(str(self.path)) as f:
+            f.seek(first)
+            x = f.read(max(0, stop - first), dtype="float32", always_2d=True)
+        return np.repeat(x, 2, axis=1) if x.shape[1] == 1 else np.ascontiguousarray(x[:, :2])
+
+
+class ClipRecordings:
+    """What each clip of a track plays: the track's recording, or the clip's own.
+
+    `track_audio` is the track's recording, or a function that reads it when a clip first asks."""
+
+    def __init__(self, root: Path, track_audio, cache_dir: Path | None):
+        self.root, self.track_audio, self.cache_dir = Path(root), track_audio, cache_dir
+        self._own: dict[str, _Excerpts] = {}
+
+    def __call__(self, clip: dict[str, Any]):
+        name = clip.get("source")
+        if not name:
+            if callable(self.track_audio):
+                self.track_audio = self.track_audio()
+            return self.track_audio
+        if name not in self._own:
+            self._own[name] = _Excerpts(project.resolve_song_asset(self.root, name), self.cache_dir)
+        return self._own[name]
 
 
 def _clip_timing(track: dict[str, Any], bpm: float) -> dict[str, Any] | None:
@@ -656,6 +763,11 @@ def _clip_timing(track: dict[str, Any], bpm: float) -> dict[str, Any] | None:
     }
 
 
+def recorded_bpm(clip: dict[str, Any], clip_timing: dict[str, Any]) -> float:
+    """The tempo a clip's recording was made at: its own where it says so, else the track's."""
+    return clip_timing["source_bpm"] if "source_bpm" not in clip else timing.check_bpm(clip["source_bpm"], "A clip's source_bpm")
+
+
 def _clip_source(
     src_audio: np.ndarray,
     clip: dict[str, Any],
@@ -673,7 +785,7 @@ def _clip_source(
     if clip_timing is None or clip.get("timebase", clip_timing["timebase"]) != "beats":
         return seg, None
     start_beat = float(clip.get("start_bar", 0.0)) * bar_s * clip_timing["bpm"] / 60.0
-    anchors = timing.beat_locked_anchors(clip_timing["tempo"], start_beat, len(seg), clip_timing["source_bpm"], S)
+    anchors = timing.beat_locked_anchors(clip_timing["tempo"], start_beat, len(seg), recorded_bpm(clip, clip_timing), S)
     return seg, anchors
 
 
@@ -693,6 +805,57 @@ def _clip_segment(
     return timing.warp(seg, *anchors, S, clip_timing["warp_mode"])
 
 
+# A clip holding any of these was edited in the clip view and is played by the sound core.
+CLIP_EDIT_KEYS = ("edit", "fade_in_shape", "fade_out_shape", "level", "words", "tune", "notes", "stretch", "harmonies", "pitch_line", "stretch_line", "repair", "method")
+
+
+def _clips_edited(clips) -> bool:
+    return any(isinstance(c, dict) and any(k in c for k in CLIP_EDIT_KEYS) for c in clips or [])
+
+
+def _clip_audio():
+    try:
+        import clip_audio
+    except ImportError:
+        raise RuntimeError("This song has edited clips, which this copy of the engine doesn't include.") from None
+    _core_host()
+    return clip_audio
+
+
+def _repaired(src_audio: np.ndarray, clip: dict[str, Any], cache_dir: Path | None) -> np.ndarray:
+    """The recording as the clip's repair steps leave it. ``cache_dir`` is the song's .paw_cache."""
+    if not clip.get("repair"):
+        return src_audio
+    src_audio = _whole(src_audio)
+    try:
+        import repair_steps
+    except ImportError:
+        raise RuntimeError("This song has repaired clips, which this copy of the engine doesn't include.") from None
+    _core_host()
+    other = None if cache_dir is None else repair_steps.other_in(Path(cache_dir).parent)
+    return repair_steps.source(src_audio, clip, cache_dir, other=other)
+
+
+def _whole(audio) -> np.ndarray:
+    """A recording as one array, where an excerpt reader may stand for it."""
+    return audio.whole() if isinstance(audio, _Excerpts) else audio
+
+
+def _repair_sources(song_dir: Path, track: dict[str, Any], digest=None) -> dict[str, str]:
+    """The other tracks a track's repair steps listen to, by their recordings."""
+    names = sorted({
+        step["from"] for clip in track.get("clips") or [] if isinstance(clip, dict)
+        for step in clip.get("repair") or [] if step.get("from") and step.get("on", True)
+    })
+    if not names:
+        return {}
+    tracks = _native_tools().current_song(song_dir)["tracks"]
+    return {
+        name: (digest or project.file_sha256)(project.resolve_song_asset(song_dir, tracks[name]["source"])) if name in tracks else "missing"
+        for name in names
+    }
+
+
 def _place_clips(
     src_audio: np.ndarray,
     clips: list[dict[str, Any]] | None,
@@ -700,7 +863,18 @@ def _place_clips(
     total_frames: int,
     start_frame: int = 0,
     clip_timing: dict[str, Any] | None = None,
+    cache_dir: Path | None = None,
+    quarter_s: float | None = None,
+    recording: Callable[[dict[str, Any]], Any] | None = None,
 ) -> np.ndarray:
+    """`recording` gives what a clip plays; without it every clip plays `src_audio`."""
+    recording = recording or (lambda clip: src_audio)
+    if _clips_edited(clips):
+        return _clip_audio().place(
+            clips, lambda clip: _clip_source(_repaired(recording(clip), clip, cache_dir), clip, bar_s, clip_timing), bar_s, total_frames, start_frame,
+            clip_timing, cache_dir,
+            quarter_s=quarter_s,
+        )
     out = np.zeros((total_frames, 2), dtype=np.float32)
     if not clips and clip_timing is not None:
         clips = [{"start_bar": 0.0}]
@@ -712,7 +886,7 @@ def _place_clips(
         return out
     for clip in clips:
         start_bar = float(clip.get("start_bar", 0.0))
-        seg = _clip_segment(src_audio, clip, bar_s, clip_timing)
+        seg = _clip_segment(recording(clip), clip, bar_s, clip_timing)
         if seg is None:
             continue
         seg = seg.copy()
@@ -730,7 +904,7 @@ def _place_clips(
 class _BypassedStage:
     """Keeps a bypassed effect in place without processing audio.
 
-    The wrapped Pedalboard stage stays constructible and inspectable so chain
+    The wrapped stage stays constructible and inspectable so chain
     positions and automation.fx[].stage indices remain stable, while calling
     the stage is a no-op.
     """
@@ -753,7 +927,7 @@ class _BypassedStage:
             setattr(self._inner, name, value)
 
 
-def _resolve_fx_stages(spec: str | list[dict[str, Any]], *, in_host: bool = False) -> list[Any]:
+def _resolve_fx_stages(spec: str | list[dict[str, Any]], *, in_host: bool = False, clock: Any = None) -> list[Any]:
     import perform
 
     if isinstance(spec, str):
@@ -771,32 +945,36 @@ def _resolve_fx_stages(spec: str | list[dict[str, Any]], *, in_host: bool = Fals
             import perform
 
             stage_spec = {k: v for k, v in st.items() if k != "bypass"}
-            vst_stages = perform.stages({"stages": [stage_spec]})
+            vst_stages = perform.stages({"stages": [stage_spec]}, **({"clock": clock} if clock else {}))
             if bypassed:
                 built.extend(_BypassedStage(inner) for inner in vst_stages)
             else:
                 built.extend(vst_stages)
         else:
-            cls = getattr(pedalboard, st["fx"])
-            instance = cls(**{k: v for k, v in st.items() if k not in ("fx", "bypass")})
+            instance = classic_fx.stage(st["fx"], {k: v for k, v in st.items() if k not in ("fx", "bypass")})
             built.append(_BypassedStage(instance) if bypassed else instance)
     return built
 
 
-def _apply_fx_stages(audio: np.ndarray, stages: list[Any]) -> np.ndarray:
+def _apply_fx_stages(audio: np.ndarray, stages: list[Any], start_frame: int = 0) -> np.ndarray:
     if not stages:
         return audio
     y = np.ascontiguousarray(audio.T, dtype=np.float32)
     for st in stages:
-        y = _process_stage(st, y, reset=True)
+        y = _process_stage(st, y, reset=True, start=start_frame)
     return np.ascontiguousarray(y.T, dtype=np.float32)
 
 
-def _process_stage(stage, block, *, reset, automated=False):
-    # Pedalboard infers the channel axis from the smaller dimension.
+def _is_told(stage) -> bool:
+    """Whether a stage is a plug-in that is told the song (and so has its delay removed)."""
+    return not isinstance(stage, _BypassedStage) and isinstance(getattr(stage, "clock", None), plugin_host.Clock)
+
+
+def _process_stage(stage, block, *, reset, automated=False, start=0):
+    # An effect takes the shorter dimension for the channels.
     frames = block.shape[1]
     padded = np.pad(block, ((0, 0), (0, 3 - frames))) if frames < 3 else block
-    result = stage(padded, S, reset=reset)
+    result = stage(padded, S, reset=reset, **({"start": start} if _is_told(stage) else {}))
     if result.shape != padded.shape:
         mode = "block automation" if automated else "fixed-length processing"
         raise ValueError(f"{type(stage).__name__} buffers audio and cannot support {mode}")
@@ -810,12 +988,55 @@ def _automation_value(points: list[list[float]], bar_s: float, frame: float) -> 
     return float(np.interp(float(frame), xs, ys))
 
 
+# What a plug-in hears again before a stretch that is printed on its own, after its delay changed.
+TIMED_LEAD = 750 * FX_BLOCK
+
+
+def _timed_automated(stage, y: np.ndarray, set_knobs: Callable[[int], None], start: int) -> np.ndarray:
+    """An automated plug-in that is told the song, over (2, frames) with its delay removed.
+
+    A control can change the delay. The output of one pass would then have a hole or repeat itself
+    there, so each stretch with one delay is printed again with that delay, led in by what came
+    before it, and fed on until the whole stretch has come out.
+    """
+    frames = y.shape[1]
+
+    def feed(pos: int, knobs_at: int, reset: bool):
+        set_knobs(knobs_at)
+        block = np.ascontiguousarray(y[:, pos : pos + FX_BLOCK])
+        return stage.stream(block, S, start=start + pos, reset=reset, flush=pos + block.shape[1] >= frames)
+
+    pieces, delays = [], []
+    for pos in range(0, frames, FX_BLOCK):
+        piece, delay = feed(pos, pos, pos == 0)
+        pieces.append(piece)
+        delays.append(delay)
+    if len(set(delays)) == 1:
+        return np.ascontiguousarray(np.concatenate(pieces, axis=1)[:, delays[0] : delays[0] + frames])
+    out = np.zeros_like(y)
+    first = 0
+    while first < frames:
+        delay = delays[first // FX_BLOCK]
+        end = first
+        while end < frames and delays[end // FX_BLOCK] == delay:
+            end += FX_BLOCK
+        end = min(end, frames)
+        lead = max(0, first - TIMED_LEAD)
+        last = (end - 1) // FX_BLOCK * FX_BLOCK
+        heard = [feed(pos, min(max(pos, first), last), pos == lead)[0]
+                 for pos in range(lead, min(frames, end + delay), FX_BLOCK)]
+        out[:, first:end] = np.concatenate(heard, axis=1)[:, first - lead + delay : end - lead + delay]
+        first = end
+    return out
+
+
 def _apply_fx_stages_automated(
     audio: np.ndarray,
     stages: list[Any],
     fx_auto: list[dict[str, Any]] | None,
     bar_s: float,
     start_frame: int = 0,
+    clock_start: int | None = None,
 ) -> np.ndarray:
     """Apply stages, segmenting only stages whose parameters are automated.
 
@@ -823,8 +1044,9 @@ def _apply_fx_stages_automated(
     reverb or delay keeps its tail across block boundaries. Stages without
     automation stay on the original whole-buffer path.
     """
+    told_from = start_frame if clock_start is None else clock_start
     if not fx_auto:
-        return _apply_fx_stages(audio, stages)
+        return _apply_fx_stages(audio, stages, told_from)
     if not stages:
         return audio
     entries_by_stage: dict[int, list[tuple[str, list[list[float]]]]] = {}
@@ -839,9 +1061,14 @@ def _apply_fx_stages_automated(
             raise ValueError(f"Invalid fx automation entry: {entry!r}") from exc
         if stage_idx < 0 or stage_idx >= len(stages):
             raise ValueError(f"fx automation stage {stage_idx} is out of range for {len(stages)} stages")
-        if not isinstance(param, str) or not hasattr(stages[stage_idx], param):
+        resolve = getattr(stages[stage_idx], "resolve", None) if isinstance(param, str) else None
+        if callable(resolve):  # a plug-in: by the knob's fixed number, when the lane has it
+            key = resolve(param, entry.get("param_id"))
+        else:
+            key = param if isinstance(param, str) and hasattr(stages[stage_idx], param) else None
+        if key is None:
             raise ValueError(f"Effect stage {stage_idx} has no parameter {param!r}")
-        entries_by_stage.setdefault(stage_idx, []).append((param, points))
+        entries_by_stage.setdefault(stage_idx, []).append((key, points))
     y = np.ascontiguousarray(audio.T, dtype=np.float32)
     n_frames = y.shape[1]
     if n_frames == 0:
@@ -851,49 +1078,558 @@ def _apply_fx_stages_automated(
             continue
         entries = entries_by_stage.get(stage_idx)
         if not entries:
-            y = _process_stage(st, y, reset=True)
+            y = _process_stage(st, y, reset=True, start=told_from)
             continue
-        pieces: list[np.ndarray] = []
-        for pos in range(0, n_frames, FX_BLOCK):
-            block = np.ascontiguousarray(y[:, pos : pos + FX_BLOCK])
-            mid_frame = start_frame + pos + block.shape[1] // 2
+
+        def set_knobs(pos: int) -> None:
+            mid_frame = start_frame + pos + min(FX_BLOCK, n_frames - pos) // 2
             for param, points in entries:
                 if points:
                     value = _automation_value(points, bar_s, mid_frame)
                     if not math.isfinite(value):
                         raise ValueError(f"Non-finite fx automation value for stage {stage_idx} parameter {param!r}")
-                    setattr(st, param, value)
+                    if callable(getattr(st, "set_value", None)):
+                        st.set_value(param, value)
+                    else:
+                        setattr(st, param, value)
+
+        if _is_told(st):
+            y = _timed_automated(st, y, set_knobs, told_from)
+            continue
+        pieces: list[np.ndarray] = []
+        for pos in range(0, n_frames, FX_BLOCK):
+            block = np.ascontiguousarray(y[:, pos : pos + FX_BLOCK])
+            set_knobs(pos)
             pieces.append(_process_stage(st, block, reset=(pos == 0), automated=True))
         y = np.ascontiguousarray(np.concatenate(pieces, axis=1), dtype=np.float32)
     return np.ascontiguousarray(y.T, dtype=np.float32)
 
 
-def _apply_fx(audio, spec, fx_auto=None, bar_s=1.0, start_frame=0, *, isolated=False):
-    """Route path-based chains through the effect host, including automation."""
+class SongTime(NamedTuple):
+    """What a chain printed away from its song tells its built-in tools from project.EXPORT_SOUND on."""
+    bpm: float
+    time_signature: tuple[int, int]
+    lanes: list | None  # the channel's tool automation
+    start_frame: int  # the song frame of the first sample
+
+    @classmethod
+    def of(cls, song, channel, start_frame):
+        """The time of `song` for the chain of `channel`, a track, a return or the master."""
+        auto = channel.get("automation")
+        ts = song.get("time_signature") or (4, 4)
+        return cls(float(song["bpm"]), (int(ts[0]), int(ts[1])), auto.get("fx") if isinstance(auto, dict) else None, int(start_frame))
+
+    @property
+    def bar_s(self) -> float:
+        return project.bar_and_beat_seconds(self.bpm, self.time_signature)[0]
+
+
+# Returns and the master printed their tools with one second to a 4/4 bar before project.EXPORT_SOUND.
+_UNTOLD_BAR_S = 1.0
+
+
+def _apply_bus_fx(audio, chain, song, channel, start_frame, *, isolated):
+    """A return's or the master's chain, printed over audio that starts at song frame `start_frame`."""
+    return _apply_fx(audio, _marked(chain, song), None, _UNTOLD_BAR_S, 0, isolated=isolated,
+                     song_time=SongTime.of(song, channel, start_frame), **_channel_clock(song, channel, start_frame))
+
+
+def _apply_fx(audio, spec, fx_auto=None, bar_s=None, start_frame=0, *, isolated=False, song_time=None, clock=None,
+              clock_start=None):
+    """Route path-based chains through the effect host, including automation.
+
+    `fx_auto`, `bar_s` and `start_frame` are what stages from before project.EXPORT_SOUND are told,
+    `song_time` what later built-in tools are told instead.
+
+    clock: what the chain's plug-ins are told on a channel that prints the new way, and clock_start the
+    song frame of the first sample when that is not start_frame.
+    """
     import perform
+
+    told = {} if clock is None else {"clock_start": start_frame if clock_start is None else clock_start}
 
     if isinstance(spec, str):
         spec = BUILTIN_CHAINS[spec] if spec in BUILTIN_CHAINS else perform.preset("chains", spec)["stages"]
+    if _has_native(spec):
+        def current(stage):
+            return song_time is not None and stage.get("sound", 1) >= project.EXPORT_SOUND
+
+        native_tools = _native_tools()
+        runs = native_tools.segments(spec, fx_auto, current)
+        by_song = native_tools.segments(spec, song_time.lanes if song_time else None, current)
+        for (native, stages, lanes), (_, _, song_lanes) in zip(runs, by_song):
+            if not native:
+                audio = _apply_fx(audio, stages, lanes, bar_s, start_frame, isolated=isolated, song_time=song_time,
+                                  clock=clock, clock_start=clock_start)
+            elif current(stages[0]):
+                audio = _apply_native(audio, stages, song_lanes, song_time.bar_s, song_time.start_frame,
+                                      {"bpm": song_time.bpm, "time_signature": list(song_time.time_signature)})
+            else:
+                audio = _apply_native(audio, stages, lanes, bar_s, start_frame, {})
+        return audio
     if perform.needs_host({"stages": spec}) or (isolated and any("vst" in stage for stage in spec)):
+        if clock is not None:
+            told["clock"] = dataclasses.asdict(clock)
         return perform.run_host({
             "stages": spec,
-            "daw": {"fx_auto": fx_auto, "bar_s": bar_s, "start_frame": start_frame},
+            "daw": {"fx_auto": fx_auto, "bar_s": bar_s, "start_frame": start_frame, **told},
         }, audio)
-    return _apply_fx_stages_automated(audio, _resolve_fx_stages(spec), fx_auto, bar_s, start_frame)
+    stages = _resolve_fx_stages(spec, **({} if clock is None else {"clock": clock}))
+    return _apply_fx_stages_automated(audio, stages, fx_auto, bar_s, start_frame, **told)
 
 
-def _print_guitar(src_path: Path, loop_end: int | None) -> np.ndarray:
-    """The whole print of a guitar job, without the notes at or past the loop end."""
+def _built_in_stages(chain) -> list[dict]:
+    """The stages of a chain, or of a named chain, that name a built-in effect (not a plug-in or a paw: tool)."""
+    import perform
+
+    if isinstance(chain, str):
+        chain = BUILTIN_CHAINS[chain] if chain in BUILTIN_CHAINS else perform.preset("chains", chain)["stages"]
+    return [s for s in chain if isinstance(s, dict) and "fx" in s and not str(s["fx"]).startswith("paw:")]
+
+
+def _has_native(chain) -> bool:
+    return isinstance(chain, list) and any(
+        isinstance(s, dict) and str(s.get("fx", "")).startswith("paw:") for s in chain
+    )
+
+
+def _core_host():
+    try:
+        import core_host
+    except ImportError:
+        raise RuntimeError("This song uses PawMusic's built-in tools, which this copy of the engine doesn't include.") from None
+    return core_host
+
+
+def _level_store(root, song, names: dict) -> tuple:
+    """Where this song's automatic levels are kept; `names` maps kind to {name: stem file}."""
+    core_host = _core_host()
+    import levels
+
+    stems = [(kind, name, file) for kind, files in names.items() for name, file in files.items()]
+    heard = levels.heard(song, stems, _key_sources(song))
+    # What the tools are handed besides the song: recordings and notes can change under the same name.
+    native = _native_tools()
+    if native.needs_data(song):
+        try:
+            song = dict(song, held_files={where: native.data_hashes(Path(root), song, chain) for where, chain in native.chains(song)})
+        except (OSError, ValueError):
+            pass  # The render then says which file is missing.
+    return root, levels.name_for(core_host.core_sha256(), song, heard)
+
+
+def _keep_levels_as(root, song, measured: dict, played: dict) -> None:
+    """Keep the levels a looped render measured on the whole stems under the names of the
+    loop-cut stems too, which Live plays: the two sound the same up to the loop's end."""
+    import levels
+
+    found = levels.load(root, _level_store(root, song, {"track": measured})[1])
+    if found is not None:
+        levels.save(root, _level_store(root, song, {"track": played})[1], found)
+
+
+def _native_tools():
+    _core_host()
+    import native_tools
+
+    return native_tools
+
+
+def _marked(chain, song):
+    """native_tools.marked for a chain of `song`, which is the song or its folder."""
+    if not _has_native(chain):
+        return chain
+    native = _native_tools()
+    return native.marked(chain, song if isinstance(song, dict) else lambda: native.current_song(song))
+
+
+def _printed_track(track):
+    return _native_tools().printed_track(track) if _has_native(track.get("fx")) else track
+
+
+def _apply_native(audio, stages, lanes, bar_s, start_frame, timing):
+    """Run native stages over one signal through the core, delay removed. The core hears nothing of the
+    song but what is passed here: the bar length, `timing` (tempo and metre) and the automation."""
+    if bar_s is None:
+        raise ValueError("A chain with built-in tools needs the song's bar length")
+    stages, meter = _native_tools().carry_notes(stages)
+    song = {**meter, **timing, "bar_seconds": bar_s, "tracks": {"chain": {"fx": stages, "automation": {"fx": lanes}}}}
+    outputs, _ = _core_host().render(
+        song, {("track", "chain"): np.ascontiguousarray(audio, dtype=np.float32)}, int(start_frame), len(audio),
+        kinds=("post",), origin=int(start_frame),
+    )
+    return outputs[("post", "chain")]
+
+
+def _live_native_tracks(song: dict) -> list[str]:
+    """Tracks whose chain ends in native tools, which the core runs after the stem."""
+    out = []
+    for tid, track in (song.get("tracks") or {}).items():
+        chain = track.get("fx")
+        if _has_native(chain) and _native_tools().live_start(chain) < len(chain):
+            out.append(tid)
+    return out
+
+
+def _key_sources(song: dict) -> set[str]:
+    """Tracks that native tools listen to, or are linked with, which must be heard even when muted."""
+    found: set[str] = set()
+    tracks = song.get("tracks") or {}
+    linked = [tid for tid, t in tracks.items() if any(isinstance(s, dict) and s.get("link") for s in (t.get("fx") if isinstance(t.get("fx"), list) else []))]
+    sidechain = (song.get("master") or {}).get("sidechain")
+    if isinstance(sidechain, dict) and isinstance(sidechain.get("key_track"), str):
+        found.add(sidechain["key_track"])
+
+    def walk(value):
+        if isinstance(value, dict):
+            if value.get("link") and isinstance(value.get("fx"), str):
+                found.update(linked)
+            key = value.get("key")
+            if isinstance(key, dict):
+                for source in key.get("from") or [key]:
+                    if isinstance(source, dict) and isinstance(source.get("track"), str):
+                        found.add(source["track"])
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk([t.get("fx") for t in tracks.values()])
+    walk([r.get("chain") for r in (song.get("returns") or {}).values()])
+    walk((song.get("master") or {}).get("fx"))
+    return found
+
+
+def _whole_mix(song: dict) -> bool:
+    """Whether the song's mix runs in the core, as Live plays it. The core decides
+    from the same song; a song without built-in tools never needs it."""
+    master = song.get("master") or {}
+    chains = [t.get("fx") for t in (song.get("tracks") or {}).values()]
+    chains += [r.get("chain") for r in (song.get("returns") or {}).values()]
+    chains.append(master.get("fx"))
+    if master.get("mix") != "core" and not any(_has_native(c) for c in chains):
+        return False
+    return bool(_core_host().Core().load(song)["whole_mix"])
+
+
+# Frames a range is rendered past its end, for the core's limiter to see what follows: more than it delays by.
+CEILING_AHEAD = 2048
+
+
+def _has_core() -> bool:
+    try:
+        _core_host()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _ceiling_held(before: np.ndarray, after: np.ndarray) -> dict:
+    """What the ceiling did: the frames it changed, and the most it took off the highest sample of 10 ms."""
+    changed = int(np.count_nonzero((before != after).any(axis=1)))
+    if not changed:
+        return {"reduced_frames": 0, "max_reduction_db": 0.0}
+    starts = np.arange(0, len(before), S // 100)
+    went, came = (np.maximum.reduceat(np.abs(x).max(axis=1), starts) for x in (before, after))
+    loud = went > 1e-3
+    down = 20.0 * np.log10(went[loud] / np.maximum(came[loud], 1e-12))
+    return {"reduced_frames": changed, "max_reduction_db": max(0.0, float(down.max(initial=0.0)))}
+
+
+def _ceiling_in_core(audio: np.ndarray, song: dict) -> np.ndarray:
+    """The song's own ceiling on a mix made outside the core: the core's limiter alone, which is what ends
+    a mix in the core too."""
+    master = song.get("master") or {}
+    only = {"sound": project.sound_of(song), "tracks": {"mix": {}}, "master": {"mix": "core"} | {
+        key: master[key] for key in ("limiter", "ceiling_db", "low_end") if master.get(key) is not None}}
+    outputs, _ = _core_host().render(only, {("track", "mix"): np.ascontiguousarray(audio, dtype=np.float32)},
+                                     0, len(audio), kinds=("master",))
+    return outputs[("master", "Master")]
+
+
+def ceiling_stage(song: dict, whole: bool) -> dict:
+    """What ends the export of the song: `none` without a ceiling; `core_limiter` with what it does with low
+    notes, in a whole mix (`whole`) or behind a mix made outside the core; the older `true_peak` limiter; else
+    the limiter the song names."""
+    master = song.get("master") or {}
+    if master.get("ceiling_db") is None:
+        return {"stage": "none"}
+    mode = _master_limiter(master)
+    if mode != "true_peak":
+        return {"stage": mode}
+    if not whole and not (project.ceiling_in_core(song) and _has_core()):
+        return {"stage": "true_peak"}
+    way = master.get("low_end") or ("kick_rounded" if project.sound_of(song) >= 3 else "earlier")
+    return {"stage": "core_limiter", "low_end": way}
+
+
+def export_ceiling(root: Path, song: dict) -> dict:
+    """`ceiling_stage` of a song as it is saved, for a player that has to end the mix as the export does."""
+    # Only a mix whose ceiling would otherwise be the older limiter needs the core asked where it runs.
+    whole = False
+    if not project.ceiling_in_core(song):
+        with _native_tools().song_data(root) if _has_core() else contextlib.nullcontext():
+            whole = _whole_mix(song)
+    return ceiling_stage(song, whole)
+
+
+def _channel_clock(song: dict, channel: dict, start: int) -> dict:
+    """The clock arguments of _apply_fx for a return or the master that prints the new way."""
+    clock = plugin_print.clock(song, channel)
+    return {"clock": clock, "clock_start": start} if clock else {}
+
+
+def _render_whole_mix(root, cache_dir, song, bpm, bar_s, timeline_frames, loop_end, *, use_cache, host_mode, host_timeout, cut=False):
+    """Tracks, faders, sends, returns, side-chain, master chain and limiter in the
+    core, from the printed stems, over the whole timeline."""
+    core_host = _core_host()
+    tracks = song.get("tracks") or {}
+    returns = song.get("returns") or {}
+    any_solo = any(bool(t.get("solo")) for t in tracks.values())
+    active = [tid for tid, t in tracks.items() if not t.get("mute") and (not any_solo or t.get("solo"))]
+    needed = set(active) | (_key_sources(song) & set(tracks))
+    sent: set[str] = set()
+    for tid in active:
+        auto = tracks[tid].get("automation")
+        buses = set(tracks[tid].get("sends") or {})
+        buses |= {name for name, points in ((auto.get("sends") if isinstance(auto, dict) else None) or {}).items() if points}
+        for bus in buses:
+            if bus not in returns:
+                raise KeyError(f"Track '{tid}' sends to unknown return bus '{bus}'")
+        sent |= buses
+    sources: dict[tuple[str, str], Any] = {}
+    out: dict[str, Any] = {"raw_files": {}, "raw_returns": {}, "cached": [], "rendered": [], "errors": {}, "warnings": []}
+    opened = []
+    try:
+        for tid, track in tracks.items():
+            if tid not in needed:
+                continue
+            try:
+                _raw, name, hit = _cached_raw_track(
+                    root, cache_dir, tid, _printed_track(track), bpm, bar_s, timeline_frames, 0, timeline_frames,
+                    use_cache=use_cache, host_mode=host_mode, host_timeout=host_timeout, loop_end=loop_end, cut=cut,
+                )
+            except Exception as exc:
+                if not (isinstance(exc, _TRACK_ERRORS) and _host_failure_is_partial(track, host_mode)):
+                    exc.failed_tracks = {tid: _track_reason(root, track, exc)}
+                    raise
+                out["errors"][tid] = _track_reason(root, track, exc)
+                continue
+            out["cached" if hit else "rendered"].append(tid)
+            out["raw_files"][tid] = name
+            source = core_host.WavSource(cache_dir / name)
+            opened.append(source)
+            sources[("track", tid)] = source
+        # A return with plug-in effects can't run in the core: take what the tracks
+        # send it, process that here, and feed it back.
+        engine = core_host.Core()
+        layout = engine.load(song)
+        printed = [i["name"] for i in layout["inputs"] if i["kind"] == "return" and i["name"] in sent]
+        # The published stems, returns and master, each a whole timeline of float32 stereo, and as
+        # much again for the working files of a render in one piece, should the parts not fit.
+        processed.reserve(2 * (len(tracks) + len(returns) + 2) * timeline_frames * 8)
+
+        def print_return(bus, send, key=None):
+            wet = _printed_return(root, song, bus, send, key, isolated=host_mode == "process")
+            sources[("return", bus)] = wet
+            # Live's core takes the same printed sound.
+            name = f"{bus}_return_{hashlib.sha256(np.ascontiguousarray(wet)).hexdigest()[:16]}.wav"
+            if _read_cache(cache_dir / name) is None:
+                _write_wav_atomic(cache_dir / name, wet, cache=True)
+            out["raw_returns"][bus] = name
+            return wet
+
+        def store():
+            return _level_store(root, song, {"track": out["raw_files"], "return": out["raw_returns"]})
+
+        def store_name():
+            return store()[1]
+
+        mixed, full = None, False
+        if use_cache and not out["errors"]:
+            import native_mix
+
+            try:
+                mixed = native_mix.render(engine, song, sources, timeline_frames, (root, store_name), _engine_source_hash(),
+                                          _render_workers(), printed=printed, print_return=print_return)
+            except processed.NoRoom:
+                full = True
+        if mixed is None:
+            # The unsplit render, from the start: nothing a part printed counts.
+            for bus in printed:
+                sources.pop(("return", bus), None)
+            out["raw_returns"].clear()
+            if full:
+                processed.forget()
+                out["warnings"].append("The disk has too little room to keep the parts of this mix, so the next "
+                                       "export works everything out again. Free some space to change that.")
+            if printed:
+                buses, _ = core_host.render(song, sources, 0, timeline_frames, kinds=("send",), store=_level_store(root, song, {"track": out["raw_files"]}))
+                for bus in printed:
+                    print_return(bus, buses[("send", bus)])
+            mixed = core_host.render(song, sources, 0, timeline_frames, kinds=("master", "track", "return"), store=store())
+        outputs, receipt = mixed
+    finally:
+        for source in opened:
+            source.close()
+    out["stems"] = {tid: outputs[("track", tid)] for tid in active if tid in out["raw_files"]}
+    out["returns"] = {bus: outputs[("return", bus)] for bus in returns if bus in sent}
+    out["master"] = outputs[("master", "Master")]
+    out["receipt"] = dict(receipt, whole_mix=True)
+    return out
+
+
+def _printed_return(root, song, bus, send, key, *, isolated):
+    """What a return with plug-in effects makes of `send`, at the return's level. `key` names the sound of
+    `send`; with it the print is kept and the same send through the same effects is not printed again."""
+    spec = song["returns"][bus]
+    gain_db = float(spec.get("gain_db", 0.0))
+    name = None
+    if key is not None:
+        at = SongTime.of(song, spec, 0)
+        clock = plugin_print.clock(song, spec)
+        name = processed.digest(["printed return", key, len(send), _marked(spec["chain"], song),
+                                 _raw_dependencies({"engine": {}, "fx": spec["chain"]}), gain_db,
+                                 [at.bpm, list(at.time_signature), at.lanes, at.bar_s], song.get("sound"),
+                                 clock and dataclasses.asdict(clock),
+                                 _engine_source_hash(), platform.system(), platform.machine(),
+                                 scipy.__version__, np.__version__])
+        saved = processed.load(root, name, len(send), (1,), "printed")
+        if saved:
+            return saved[1][0]
+    wet = _apply_bus_fx(send, spec["chain"], song, spec, 0, isolated=isolated)
+    wet = np.ascontiguousarray(wet * db_to_lin(gain_db), dtype=np.float32)
+    if name is not None:
+        kept = processed.save(root, name, {}, [wet], "printed")
+        if kept:
+            return kept[0]
+    return wet
+
+
+def _run_native_tracks(root, cache_dir, song, active, bpm, bar_s, timeline_frames, *, use_cache, host_mode, host_timeout,
+                       loop_end=None):
+    """Every heard track after its live native tools, over the whole song.
+
+    Returns ({track: (timeline_frames, 2)}, receipt, {track: cached stem}). The core
+    starts at the top of the song, so a range preview matches the full export. With
+    `loop_end`, the stems are cut there.
+    """
+    core_host = _core_host()
+    tracks = song.get("tracks") or {}
+    needed = set(active) | (_key_sources(song) & set(tracks))
+    sources, stems, opened = {}, {}, []
+    try:
+        for tid in tracks:
+            if tid not in needed:
+                continue
+            _raw, name, _hit = _cached_raw_track(
+                root, cache_dir, tid, _printed_track(tracks[tid]), bpm, bar_s, timeline_frames, 0, timeline_frames,
+                use_cache=use_cache, host_mode=host_mode, host_timeout=host_timeout, loop_end=loop_end,
+                cut=loop_end is not None,
+            )
+            stems[tid] = name
+            source = core_host.WavSource(cache_dir / name)
+            opened.append(source)
+            sources[("track", tid)] = source
+        outputs, receipt = core_host.render(song, sources, 0, timeline_frames, kinds=("post",), store=_level_store(root, song, {"track": stems}))
+    finally:
+        for source in opened:
+            source.close()
+    return {tid: audio for (_kind, tid), audio in outputs.items() if tid in needed}, receipt, stems
+
+
+#: The fade that ends a recording at the loop end.
+_LOOP_CUT_FADE = round(0.005 * S)
+
+
+def _held_past_loop_end(tid, count: int) -> None:
+    if count:
+        vst_host.warn(f"Track '{tid}': {count} note{'s' if count > 1 else ''} held past the loop end "
+                      f"end{'' if count > 1 else 's'} there.")
+
+
+def _cut_recording(buf: np.ndarray, at: int, tid) -> np.ndarray:
+    """`buf` ending at frame `at`, the loop end, with a short fade; what the effects do with it rings on."""
+    at = max(0, min(len(buf), at))
+    past = buf[at:]
+    if not past.size or not np.any(past):
+        return buf
+    if float(np.max(np.abs(past))) > 10.0 ** (AUDIBLE_DBFS / 20.0):
+        vst_host.warn(f"Track '{tid}': the recording goes on past the loop end and is cut there. To let it sound "
+                      "over the loop's start, set \"At the loop end\" (beside the loop bars) to \"Ring over into "
+                      "the start\".")
+    buf = np.array(buf, dtype=np.float32)
+    fade = min(at, _LOOP_CUT_FADE)
+    buf[at - fade : at] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]
+    buf[at:] = 0.0
+    return buf
+
+
+def _print_guitar(src_path: Path, loop_end: int | None, cut: str | None = None) -> np.ndarray:
+    """The whole print of a guitar job, without the notes at or past the loop end. With `cut`, the
+    track's name, a note held past it ends there."""
     import guitar
 
     job = json.loads(src_path.read_text(encoding="utf-8"))
     if loop_end is not None:
         job["notes"] = [note for note in job["notes"] if guitar.n(note[0]) < loop_end]
+        if cut is not None:
+            held = [note for note in job["notes"] if guitar.n(note[0] + note[2]) > loop_end]
+            _held_past_loop_end(cut, len(held))
+            for note in held:
+                note[2] = max(0.15, loop_end / S - note[0])  # the shortest note a guitar job takes
         if not job["notes"]:
             return np.zeros((0, 2), dtype=np.float32)  # print_lead requires a note
     with tempfile.TemporaryDirectory() as tmp:
         parts = guitar.print_lead(folder=Path(tmp) / "g", **job)
         return np.ascontiguousarray(sum(parts.values()), dtype=np.float32)
+
+
+def _pedals_down(controls: list[Any]) -> list[tuple[int, int]]:
+    """The (channel, track) pairs whose sustain pedal is still down after these control events."""
+    values = {}
+    for c in controls:
+        if c.kind == "control_change" and c.control == 64:
+            values[c.channel, c.track] = c.value
+    return [pair for pair, value in values.items() if value >= 64]
+
+
+def _loop_print_key(src_path: Path, etype: str, cutoff: int, bpm: float, cut: bool) -> tuple:
+    """Equal for two loop cutoffs whose prints are the same: a cutoff matters only through what it takes away."""
+    if etype == "guitar":
+        import guitar
+
+        notes = json.loads(src_path.read_text(encoding="utf-8"))["notes"]
+        before = [note for note in notes if guitar.n(note[0]) < cutoff]
+        held = cut and any(guitar.n(note[0] + note[2]) > cutoff for note in before)
+        return len(before), cutoff if held else None
+    doc = midi_ops.read_midi(src_path)
+    beat = cutoff * bpm / (60 * S)
+    notes = [n for n in doc.notes if n.start_beat < beat - 1e-9]
+    controls = [c for c in doc.controls if c.beat < beat]
+    held = cut and (any(n.start_beat + n.dur_beat > beat + 1e-9 for n in notes) or bool(_pedals_down(controls)))
+    return len(notes), len(controls), cutoff if held else None
+
+
+def _track_time(song_dir, track: dict[str, Any], start_frame: int) -> SongTime | None:
+    """The song's time for a track's printed chain, or None for a chain without built-in tools."""
+    if not _has_native(track.get("fx")):
+        return None
+    return SongTime.of(_native_tools().current_song(song_dir), track, start_frame)
+
+
+def _play_vst3(engine, msgs, duration_s, host_mode, timeout, clock=None, origin=0) -> np.ndarray:
+    """A VST3 instrument's print of the messages, (frames, 2). origin is the song frame it starts at."""
+    told = {"clock": clock} if clock else {}
+    if host_mode == "process":
+        # The plug-in runs in a child process; see vst_host.py.
+        return vst_host.run_vst3_track(engine, msgs, duration_s, timeout=timeout, **told,
+                                       **({"origin": origin} if clock else {}))
+    plugin = vst_host.load_configured(engine, **told)
+    out = plugin(msgs, duration=duration_s, sample_rate=S, num_channels=2, buffer_size=BLOCK, reset=True,
+                 **({"start": origin} if clock else {}))
+    return np.ascontiguousarray(out.T, dtype=np.float32)
 
 
 def _render_raw_track(
@@ -908,7 +1644,9 @@ def _render_raw_track(
     vst_host_timeout: float = vst_host.DEFAULT_TIMEOUT,
     loop_end: int | None = None,
     use_cache: bool = True,
+    cut: bool = False,
 ) -> np.ndarray:
+    """`loop_end` leaves out what starts at or past it; with `cut`, nothing held or recorded goes past it."""
     if timeline_frames is None:
         timeline_frames = start_frame + render_frames
     timeline_frames = int(timeline_frames)
@@ -924,7 +1662,7 @@ def _render_raw_track(
 
     def _from_full(raw: np.ndarray) -> np.ndarray:
         if raw.shape[0] != timeline_frames or clips:
-            placed = _place_clips(raw, clips, bar_s, timeline_frames)
+            placed = _place_clips(raw, clips, bar_s, timeline_frames, cache_dir=song_dir / ".paw_cache", quarter_s=60.0 / bpm)
         else:
             placed = np.ascontiguousarray(raw[:timeline_frames], dtype=np.float32)
         if full_window:
@@ -936,16 +1674,26 @@ def _render_raw_track(
             out[: hi - lo] = placed[lo:hi]
         return out
 
-    def read_notes():
+    clock = plugin_print.track_clock(song_dir, track)
+
+    def read_notes(end: int | None = loop_end):
         doc = midi_ops.read_midi(src_path)
-        if loop_end is not None:
-            cutoff = loop_end * bpm / (60 * S)
+        if end is not None:
+            cutoff = end * bpm / (60 * S)
             doc.notes = [n for n in doc.notes if n.start_beat < cutoff - 1e-9]
             doc.controls = [c for c in doc.controls if c.beat < cutoff]
+            if cut:
+                held = [n for n in doc.notes if n.start_beat + n.dur_beat > cutoff + 1e-9]
+                _held_past_loop_end(track.get("id"), len(held))
+                for n in held:
+                    n.dur_beat = cutoff - n.start_beat
+                doc.controls += [midi_ops.ControlEvent(cutoff, "control_change", channel, part, control=64, value=0)
+                                 for channel, part in _pedals_down(doc.controls)]
         return doc
 
     if kind == "stem" or etype == "audio":
         src_audio = _load_audio_stereo_48k(src_path, song_dir / ".paw_cache" if use_cache else None)
+        recording = ClipRecordings(song_dir, src_audio, song_dir / ".paw_cache" if use_cache else None)
         if loop_end is not None and clips:
             # Match the MIDI branches: a clip that starts at or after the loop
             # end does not play, while an earlier clip keeps its wrapped tail.
@@ -954,27 +1702,40 @@ def _render_raw_track(
                 if int(round(float(c.get("start_bar", 0.0)) * bar_s * S)) < loop_end
             ]
             buf = (
-                _place_clips(src_audio, kept, bar_s, render_frames, start_frame, clip_timing)
+                _place_clips(src_audio, kept, bar_s, render_frames, start_frame, clip_timing, song_dir / ".paw_cache", 60.0 / bpm, recording)
                 if kept
                 else np.zeros((render_frames, 2), dtype=np.float32)
             )
         else:
-            buf = _place_clips(src_audio, clips, bar_s, render_frames, start_frame, clip_timing)
-    elif clips and loop_end is not None:
+            buf = _place_clips(src_audio, clips, bar_s, render_frames, start_frame, clip_timing, song_dir / ".paw_cache", 60.0 / bpm, recording)
+        if cut and loop_end is not None:
+            buf = _cut_recording(buf, loop_end - start_frame, track.get("id"))
+    elif clips and loop_end is not None and not (clock and etype == "vst3"):
         # A note's absolute onset depends on each clip's placement and trim.
         buf = np.zeros((render_frames, 2), dtype=np.float32)
+        jobs = []
         for clip in clips:
             offset = round(float(clip.get("start_bar", 0)) * bar_s * S)
-            if offset >= loop_end:
-                continue
-            cutoff = loop_end - offset + round(float(clip.get("trim_start_s", 0)) * S)
-            # A guitar job is placed as printed, so trim and fades see all of it.
-            raw = _print_guitar(src_path, cutoff) if etype == "guitar" else _render_raw_track(
-                song_dir, dict(track, clips=[], fx=[]), bpm, bar_s, timeline_frames,
-                vst_host_mode=vst_host_mode, vst_host_timeout=vst_host_timeout, loop_end=cutoff,
-                use_cache=use_cache,
-            )
+            if offset < loop_end:
+                cutoff = loop_end - offset + round(float(clip.get("trim_start_s", 0)) * S)
+                jobs.append((clip, cutoff, _loop_print_key(src_path, etype, cutoff, bpm, cut)))
+        # The instrument plays once for all clips that hear the same notes; a print is kept while one needs it.
+        prints: dict[tuple, np.ndarray] = {}
+        for index, (clip, cutoff, key) in enumerate(jobs):
+            raw = prints.pop(key, None)
+            if raw is None:
+                # A guitar job is placed as printed, so trim and fades see all of it.
+                raw = _print_guitar(src_path, cutoff, track.get("id") if cut else None) if etype == "guitar" else _render_raw_track(
+                    song_dir, dict(track, clips=[], fx=[]), bpm, bar_s, timeline_frames,
+                    vst_host_mode=vst_host_mode, vst_host_timeout=vst_host_timeout, loop_end=cutoff,
+                    use_cache=use_cache, cut=cut,
+                )
+            if any(later == key for _clip, _cutoff, later in jobs[index + 1:]):
+                prints[key] = raw
             buf += _place_clips(raw, [clip], bar_s, render_frames, start_frame)
+    elif etype == "synth" and _current_instrument(song_dir, engine):
+        spec = {"name": engine.get("name", "pluck"), "params": engine.get("params") or {}}
+        buf = _from_full(_core_host().render_instrument(spec, read_notes(), bpm, timeline_frames))
     elif etype == "synth":
         doc = read_notes()
         if clips:
@@ -995,11 +1756,20 @@ def _render_raw_track(
         msgs = _midi_doc_to_seconds_messages(doc, bpm)
         params = dict(perform.preset("instruments", engine["preset"])["params"]) if engine.get("preset") else {}
         params.update(engine.get("params") or {})
+        song = _instrument_song(song_dir)
+        defaults = project.PLUGIN_DEFAULTS.get(engine["name"], {}) if _current_instrument(song_dir, engine) else {}
+        # A variant's knob that the installed build may not have yet: set where it can be, else said.
+        optional = {key: params.pop(key) for key in project.PLUGIN_CHOICES.get(engine["name"], {}) if key in params}
+        # Only a repeat time that follows the tempo needs the plug-in told the song.
+        echo = optional.get("echo", defaults.get("echo"))
+        timed = {"clock": plugin_print.song_clock(song)} if echo else {}
         if vst_host_mode == "process":
-            spec = {"params": params}
-            raw = vst_host.run_vst3_track(spec, msgs, duration_s, timeout=vst_host_timeout, rack_name=engine["name"])
+            spec = {"params": params, "defaults": defaults, "optional": optional}
+            raw = vst_host.run_vst3_track(spec, msgs, duration_s, timeout=vst_host_timeout, rack_name=engine["name"],
+                                          sound=project.sound_of(song, engine), **timed)
         else:
-            raw = perform.play(engine["name"], msgs, duration_s, params, binary=plugin_paths.rack_file(engine["name"]))
+            raw = perform.play(engine["name"], msgs, duration_s, params, binary=_rack_instrument(song, engine),
+                               defaults=defaults, optional=optional, **timed)
         buf = _from_full(raw)
     elif etype == "sfz":
         import rack
@@ -1024,34 +1794,61 @@ def _render_raw_track(
             scaled.save(scaled_mid)
             raw = rack.instrument(bank, scaled_mid, tmp_p / "out.wav")
         buf = _from_full(raw)
-    elif etype == "vst3":
-        doc = read_notes()
-        msgs = _midi_doc_to_seconds_messages(doc, bpm)
-        if vst_host_mode == "process":
-            # The plug-in runs in a child process; see vst_host.py.
-            raw = vst_host.run_vst3_track(engine, msgs, duration_s, timeout=vst_host_timeout)
-        else:
-            plugin = vst_host.load_configured(engine)
-            out = plugin(msgs, duration=duration_s, sample_rate=S, num_channels=2, buffer_size=BLOCK, reset=True)
-            raw = np.ascontiguousarray(out.T, dtype=np.float32)
+    elif etype == "strings":
+        import string_parts
+
+        version = 2 if _current_instrument(song_dir, engine) else 1
+        raw, plan = string_parts.render(engine, read_notes(), bpm, timeline_frames, version=version)
+        if plan["out_of_range"] or plan["crowded"]:
+            vst_host.warn(f"Track '{track['id']}': {plan['out_of_range']} notes lie outside its strings and "
+                          f"{plan['crowded']} share a string with another note of their chord.")
         buf = _from_full(raw)
+    elif etype == "vst3" and clips and clock:
+        # The plug-in is told where it is in the song, and each place a clip puts the notes is another.
+        places: dict[int, list] = {}
+        for clip in clips:
+            offset = round(float(clip.get("start_bar", 0)) * clock.bar_s * S)
+            if loop_end is None or offset < loop_end:
+                places.setdefault(offset - round(float(clip.get("trim_start_s", 0)) * S), []).append(clip)
+        buf = np.zeros((render_frames, 2), dtype=np.float32)
+        for origin, placed in places.items():
+            ends = [clip.get("trim_end_s") for clip in placed]
+            length = timeline_frames - origin
+            if None not in ends:
+                length = min(length, max(round(float(end) * S) for end in ends))
+            if length <= 0:
+                continue
+            msgs = _midi_doc_to_seconds_messages(read_notes(None if loop_end is None else loop_end - origin), bpm)
+            raw = _play_vst3(engine, msgs, length / S, vst_host_mode, vst_host_timeout, clock, origin)
+            buf += _place_clips(raw, placed, bar_s, render_frames, start_frame, clip_timing, song_dir / ".paw_cache", 60.0 / bpm)
+    elif etype == "vst3":
+        msgs = _midi_doc_to_seconds_messages(read_notes(), bpm)
+        buf = _from_full(_play_vst3(engine, msgs, duration_s, vst_host_mode, vst_host_timeout, clock))
     elif etype == "guitar":
-        buf = _from_full(_print_guitar(src_path, loop_end))
+        buf = _from_full(_print_guitar(src_path, loop_end, track.get("id") if cut else None))
     else:
         raise ValueError(f"Unsupported track engine type: {etype}")
 
-    fx_specs = track.get("fx") or []
+    fx_specs = _marked(track.get("fx") or [], song_dir)
     if fx_specs:
         auto = track.get("automation") or {}
         fx_auto = auto.get("fx") if isinstance(auto, dict) else None
-        buf = _apply_fx(buf, fx_specs, fx_auto, bar_s, start_frame, isolated=vst_host_mode == "process")
+        buf = _apply_fx(buf, fx_specs, fx_auto, bar_s, start_frame, isolated=vst_host_mode == "process",
+                        song_time=_track_time(song_dir, track, start_frame), **({"clock": clock} if clock else {}))
     if not np.isfinite(buf).all():
         raise FloatingPointError(f"Non-finite audio in track '{track['id']}'")
     return buf
 
 
-def _raw_dependencies(track):
-    """Include external assets which can change without a song.json edit."""
+def _rack_instrument(song: dict[str, Any], engine: dict[str, Any]) -> Path:
+    """The installed build of a PawMusic plug-in instrument that the track plays: the one of its
+    sound revision (engine/CONTRACT.md, "Sound revisions"), so an older song keeps the older build."""
+    return plugin_paths.rack_file(engine["name"], project.sound_of(song, engine))
+
+
+def _raw_dependencies(track, song=None):
+    """Include external assets which can change without a song.json edit. song says which sound
+    revision the track's instrument plays by."""
     import perform
 
     # Validate before reading or hashing dependencies, even on a cache hit.
@@ -1073,8 +1870,12 @@ def _raw_dependencies(track):
                 deps[sample] = project.file_sha256(path)
             elif not sample.startswith("*"):
                 deps["dynamic_sfz"] = True
+    elif kind == "strings":
+        import string_parts
+
+        deps["strings"] = string_parts.dependencies(engine)
     elif kind == "paw":
-        deps["instrument"] = project.file_sha256(plugin_paths.rack_file(engine["name"]))
+        deps["instrument"] = project.file_sha256(_rack_instrument(song or {}, engine))
         if engine.get("preset"):
             deps["preset"] = perform.preset("instruments", engine["preset"])
     elif kind == "vst3" and engine.get("path"):
@@ -1114,12 +1915,13 @@ def _content_past_end(
     end_frame: int,
     use_cache: bool = True,
     master: dict[str, Any] | None = None,
+    returns: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Audio and notes of the given tracks that start or continue past ``end_frame``."""
     lost: dict[str, dict[str, Any]] = {}
     for tid, track in tracks.items():
         try:
-            lost.update(_track_past_end(root, tid, track, bpm, bar_s, end_frame, use_cache, master or {}))
+            lost.update(_track_past_end(root, tid, track, bpm, bar_s, end_frame, use_cache, master or {}, returns or {}))
         except (OSError, EOFError, sf.LibsndfileError):
             continue  # an unreadable source fails, or is reported, by the render itself
     # Tails too quiet to hear one by one can be heard together: their peaks bound the sum.
@@ -1233,20 +2035,81 @@ def _heard_tail(track: dict[str, Any], block: np.ndarray, bar_s: float, start_fr
     return out
 
 
+def _measure_fx(audio: np.ndarray, spec: Any, fx_auto: Any = None, bar_s: float | None = None, at: int = 0,
+                song_time: SongTime | None = None) -> np.ndarray | None:
+    """A copy of the audio through an effect chain, for measuring. None when the chain cannot run,
+    which the render itself reports."""
+    try:
+        return _apply_fx(audio.copy(), spec, fx_auto, bar_s, at, isolated=True, song_time=song_time)
+    except Exception:
+        return None
+
+
+def _heard_edited(root: Path, track: dict[str, Any], block: np.ndarray, bar_s: float, at: int,
+                  returns: dict[str, dict[str, Any]]):
+    """What a cut piece of an edited track's audio adds to the mix, as far as it can be heard from that
+    piece: the track after its effects and fader, then each return it sends to."""
+    auto = track.get("automation") or {}
+    auto = auto if isinstance(auto, dict) else {}
+    if track.get("fx"):
+        through = _measure_fx(block, _marked(track["fx"], root), auto.get("fx"), bar_s, at, _track_time(root, track, at))
+        block = block if through is None else through
+    processed = _track_gain_pan(track, block, bar_s, at)
+    yield processed
+    send_auto = auto.get("sends") or {}
+    sends = dict(track.get("sends") or {})
+    for name, points in send_auto.items():
+        if points:
+            sends.setdefault(name, 0.0)
+    for name, send_db in sends.items():
+        bus = returns.get(name)
+        if not bus:
+            continue  # the render reports an unknown return
+        curve = _automation_curve(send_auto.get(name), float(send_db), bar_s, len(processed), at)
+        sent = processed * np.power(10.0, curve.astype(np.float64) / 20.0).astype(np.float32)[:, None]
+        chain = bus["chain"]
+        if _has_native(chain):
+            song = _native_tools().current_song(root)
+            wet = _measure_fx(sent, _marked(chain, song), None, _UNTOLD_BAR_S, 0, SongTime.of(song, bus, at))
+        else:
+            wet = _measure_fx(sent, chain, None, _UNTOLD_BAR_S)
+        if wet is not None:
+            yield wet * db_to_lin(float(bus.get("gain_db", 0.0)))
+
+
 def _track_past_end(
     root: Path, tid: str, track: dict[str, Any], bpm: float, bar_s: float, end_frame: int, use_cache: bool,
-    master: dict[str, Any],
+    master: dict[str, Any], returns: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     src_path = project.resolve_song_asset(root, track["source"])
     etype = (track.get("engine") or {}).get("type", "audio" if track["kind"] == "stem" else "synth")
     if track["kind"] == "stem" or etype == "audio":
         clip_timing = _clip_timing(track, bpm)
         src_audio = _load_audio_stereo_48k(src_path, root / ".paw_cache" if use_cache else None)
+        recording = ClipRecordings(root, src_audio, root / ".paw_cache" if use_cache else None)
         frames = 0
+        if _clips_edited(track.get("clips")):
+            # Edits can lengthen a clip; measure the track the core makes, two bars further on.
+            placed = _place_clips(src_audio, track["clips"], bar_s, end_frame + int(round(2 * bar_s * S)), 0, clip_timing, root / ".paw_cache" if use_cache else None, 60.0 / bpm, recording)
+            cut = placed[end_frame:]
+            heard = np.flatnonzero(np.any(cut != 0.0, axis=1))
+            if not len(heard):
+                return {}
+            # The track's effects and returns can be measured on the piece; what the master adds cannot.
+            raised = _level_can_rise({}, master)
+            lift = 1.0 if raised else db_to_lin(_master_lift_db(master))
+            peak = float(np.max(np.abs(sum(_heard_edited(root, track, cut, bar_s, end_frame, returns))))) * lift
+            info = {
+                "seconds_past_end": round((int(heard[-1]) + 1) / S, 4),
+                "peak_dbfs": math.ceil(20.0 * math.log10(max(peak, 1e-12)) * 100) / 100,
+            }
+            if raised and peak > 0.0:
+                info["level_unknown"] = True
+            return {tid: info}
         # The cut audio, summed where it would have played: clips that overlap add up.
         blocks: dict[int, np.ndarray] = {}
         for clip in track.get("clips") or [{"start_bar": 0.0}]:
-            found = _clip_source(src_audio, clip, bar_s, clip_timing)
+            found = _clip_source(recording(clip), clip, bar_s, clip_timing)
             if found is None:
                 continue
             seg, anchors = found
@@ -1333,6 +2196,7 @@ def _track_cache_key(
     bar_s: float | None = None,
     loop_end: int | None = None,
     dependencies: dict | None = None,
+    cut: bool = False,
 ) -> str:
     if timeline_frames is None:
         timeline_frames = start_frame + render_frames
@@ -1342,28 +2206,58 @@ def _track_cache_key(
         "kind": track["kind"],
         "engine": track.get("engine"),
         "clips": track.get("clips"),
-        "fx": track.get("fx") or [],
+        "fx": _marked(track.get("fx") or [], song_dir),
         "bpm": float(bpm),
         "render_frames": int(render_frames),
         "engine_epoch": ENGINE_CACHE_EPOCH,
         "engine_source": _engine_source_hash(),
     }
+    engine = track.get("engine") or {}
+    current = _current_instrument(song_dir, engine)
+    if current:
+        payload["instrument_sound"] = project.INSTRUMENT_SOUND
+    in_core = current and engine.get("type", "synth") == "synth"
+    if in_core or _has_native(track.get("fx")) or _clips_edited(track.get("clips")) or engine.get("type") == "strings":
+        payload["core_sha256"] = _core_host().core_sha256()
+        if _native_tools().needs_data({"tracks": {"t": track}}):
+            native = _native_tools()
+            payload["stage_data"] = native.data_hashes(song_dir, native.current_song(song_dir), track["fx"])
     if track["kind"] != "midi":
         # A recording at another rate is converted by these two, as its source48 entry records.
         payload["libraries"] = [np.__version__, scipy.__version__]
-    if track.get("fx") or (track.get("engine") or {}).get("type") in PEDALBOARD_ENGINE_TYPES:
-        # A chain and a hosted plug-in both render through pedalboard, and an
-        # upgrade changes what they sound like, so an older stem is stale.
-        payload["pedalboard_version"] = str(getattr(pedalboard, "__version__", "unknown"))
+    own = project.own_sources(track)
+    if own:
+        payload["clip_sources"] = {name: project.file_sha256(project.resolve_song_asset(song_dir, name)) for name in own}
+    listened = _repair_sources(song_dir, track)
+    if listened:
+        payload["repair_sources"] = listened
+    # Built-in effects and hosted plug-ins come from different code, and a change to
+    # either changes what they sound like, so an older stem is stale.
+    chain = track.get("fx") or []
+    built_in = _built_in_stages(chain)
+    if built_in:
+        payload["classic_fx"] = classic_fx.source_hash()
+    if any(stage["fx"] in classic_fx.FFMPEG_EFFECTS for stage in built_in):
+        payload["ffmpeg"] = classic_fx.ffmpeg_version()
+    if (track.get("engine") or {}).get("type") in HOSTED_ENGINE_TYPES or _chain_has(chain, "vst", "vst_path"):
+        payload["plugin_host"] = plugin_host.source_hash()
     if dependencies:
         payload["dependencies"] = dependencies
     for key in ("timebase", "source_bpm", "warp_mode"):
         if key in track:
             payload[key] = track[key]
-    if bar_s is not None and (track.get("clips") or (track.get("automation") or {}).get("fx")):
+    clock = plugin_print.track_clock(song_dir, track)
+    if clock:
+        payload["plugin_clock"] = dataclasses.asdict(clock)
+    # Printed built-in tools hear the bar length, and from EXPORT_SOUND the metre too.
+    if bar_s is not None and (track.get("clips") or (track.get("automation") or {}).get("fx") or _has_native(track.get("fx"))):
         payload["bar_s"] = bar_s
+    if any(stage.get("sound", 1) >= project.EXPORT_SOUND for stage in payload["fx"] if isinstance(stage, dict) and _has_native([stage])):
+        payload["time_signature"] = list(_native_tools().current_song(song_dir).get("time_signature") or (4, 4))
     if loop_end is not None:
         payload["loop_end"] = loop_end
+        if cut:
+            payload["loop_cut"] = True
     if track["kind"] == "midi" and (track.get("engine") or {}).get("type", "synth") == "synth":
         payload["synth_version"] = 2
     if project.is_tuned_pluck(track):
@@ -1391,7 +2285,7 @@ _CACHE_MARK = "pawmusic render cache"
 def _is_cache_entry(path: Path) -> bool:
     try:
         with sf.SoundFile(str(path)) as f:
-            return f.comment == _CACHE_MARK
+            return f.comment.startswith(_CACHE_MARK)
     except (OSError, sf.LibsndfileError):
         return False
 
@@ -1402,6 +2296,7 @@ def _prune_track_cache(
     max_bytes: int = CACHE_MAX_BYTES,
     min_age_s: float = CACHE_COLD_S,
     sources: tuple[Path, ...] = (),
+    dry_run: bool = False,
 ) -> list[str]:
     """Bound .paw_cache by deleting only stems no render can still need.
 
@@ -1442,7 +2337,8 @@ def _prune_track_cache(
         try:
             if path.stat().st_mtime != mtime:
                 continue  # written again since the scan
-            path.unlink()
+            if not dry_run:
+                path.unlink()
         except OSError:
             continue
         total -= size
@@ -1489,7 +2385,7 @@ def _apply_pan_and_gain(
 
 
 def master_chain_stages(song: dict[str, Any]) -> list[Any]:
-    """Resolve a song's master.fx list to Pedalboard stages (empty when unset)."""
+    """Resolve a song's master.fx list to effect stages (empty when unset)."""
     master = song.get("master") or {}
     spec = master.get("fx") or []
     if not spec:
@@ -1596,7 +2492,10 @@ def apply_reference_match(
 
 
 def _measure_loudness(audio: np.ndarray) -> dict[str, float]:
-    measured = compare.loudness(audio)
+    return _loudness_report(compare.loudness(audio))
+
+
+def _loudness_report(measured: dict) -> dict[str, float]:
     lufs = float(measured["lufs"])
     tp = float(measured["true_peak"])
     return {
@@ -1624,16 +2523,50 @@ def _frame_peak(x: np.ndarray) -> np.ndarray:
     return peak
 
 
-def _true_peak_blocks(audio: np.ndarray):
+def _render_workers():
+    cores = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        cores = min(cores, len(os.sched_getaffinity(0)))
+    return max(1, min(8, cores // 2))
+
+
+def _parallel_blocks(compute, blocks):
+    """Keep at most one result per worker in flight, in timeline order."""
+    workers = _render_workers()
+    blocks = iter(blocks)
+    first = list(islice(blocks, workers))
+    if workers == 1 or len(first) < 2:
+        yield from map(compute, first)
+        yield from map(compute, blocks)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque(pool.submit(compute, block) for block in first)
+        for block in blocks:
+            result = pending.popleft().result()
+            pending.append(pool.submit(compute, block))
+            yield result
+        for job in pending:
+            yield job.result()
+
+
+def _true_peak_blocks(audio: np.ndarray, *, misses=False):
     """Yield (start, per-frame stereo-linked 4x oversampled peak) block by block."""
     n = len(audio)
-    for lo in range(0, n, _TP_BLOCK):
+
+    def block(lo):
         hi = min(n, lo + _TP_BLOCK)
         a, b = max(0, lo - _TP_GUARD), min(n, hi + _TP_GUARD)
         chunk = np.asarray(audio[a:b], dtype=np.float64)
         up = signal.resample_poly(chunk, TP_OVERSAMPLE, 1, axis=0)
-        peaks = _frame_peak(up).reshape(-1, TP_OVERSAMPLE).max(axis=1)[lo - a:hi - a]
-        yield lo, np.maximum(peaks, _frame_peak(chunk[lo - a:hi - a]))
+        phases = _frame_peak(up).reshape(-1, TP_OVERSAMPLE)[lo - a:hi - a]
+        peaks = _frame_peak(chunk[lo - a:hi - a])
+        for phase in phases.T:
+            np.maximum(peaks, phase, out=peaks)
+        if misses:
+            return lo, peaks, _tp_check_misses(audio, lo, hi)
+        return lo, peaks
+
+    yield from _parallel_blocks(block, range(0, n, _TP_BLOCK))
 
 
 def true_peak_dbtp(audio: np.ndarray) -> float:
@@ -1771,28 +2704,35 @@ def _accurate_true_peaks(audio: np.ndarray, near: float) -> np.ndarray:
     hot = np.zeros(n, dtype=bool)
     rest = np.zeros(n, dtype=np.float32)
     gate = near * 10.0 ** (-_TP_CHECK_MARGIN_DB / 20.0)
-    for lo, p in _true_peak_blocks(x):
+    _tp_check_losses()
+    for lo, p, (four, short) in _true_peak_blocks(x, misses=True):
         hi = lo + len(p)
         peaks[lo:hi] = p
-        four, rest[lo:hi] = _tp_check_misses(x, lo, hi)
+        rest[lo:hi] = short
         hot[lo:hi] = p + four >= gate
     if not hot.any():
         return peaks
+
+    def refine(runs, half):
+        _tp_check_taps(half)
+        blocks = ((lo, min(stop, lo + _TP_BLOCK)) for start, stop in runs for lo in range(start, stop, _TP_BLOCK))
+
+        def reconstruct(block):
+            lo, hi = block
+            return lo, hi, _tp_reconstruct(x, lo, hi, half)
+
+        for lo, hi, dense in _parallel_blocks(reconstruct, blocks):
+            np.maximum(peaks[lo:hi], dense, out=peaks[lo:hi])
+
     hot = ndimage.maximum_filter1d(hot.view(np.int8), 2 * TP_CHECK_REACH + 1).view(bool)
-    for start, stop in _tp_runs(hot):
-        for lo in range(start, stop, _TP_BLOCK):
-            hi = min(stop, lo + _TP_BLOCK)
-            peaks[lo:hi] = np.maximum(peaks[lo:hi], _tp_reconstruct(x, lo, hi, TP_CHECK_HALF))
+    refine(_tp_runs(hot), TP_CHECK_HALF)
     tol = near * (1.0 - 10.0 ** (-_TP_CHECK_TOLERANCE_DB / 20.0))
     unsure = np.zeros(n, dtype=bool)
     for lo in range(0, n, _TP_BLOCK):
         r = rest[lo:lo + _TP_BLOCK]
         unsure[lo:lo + len(r)] = hot[lo:lo + len(r)] & (r > tol) & (peaks[lo:lo + len(r)] + r >= near)
     if unsure.any():
-        for start, stop in _tp_runs(unsure, 2 * TP_CHECK_LONG_HALF):
-            for lo in range(start, stop, _TP_BLOCK):
-                hi = min(stop, lo + _TP_BLOCK)
-                peaks[lo:hi] = np.maximum(peaks[lo:hi], _tp_reconstruct(x, lo, hi, TP_CHECK_LONG_HALF))
+        refine(_tp_runs(unsure, 2 * TP_CHECK_LONG_HALF), TP_CHECK_LONG_HALF)
     return peaks
 
 
@@ -1817,6 +2757,18 @@ def _true_peak_safety(audio: np.ndarray, ceiling_db: float) -> tuple[np.ndarray,
             return y, info
         target *= limit / tp * 10.0 ** (-0.01 / 20.0)
     raise FloatingPointError("True-peak safety did not settle under the ceiling")
+
+
+def _fixed_gain(audio: np.ndarray, ceiling_db: float) -> tuple[np.ndarray, float]:
+    """The whole master turned down by the one amount that puts its highest true peak under the
+    ceiling. No frame is treated differently from another; a master already under it is untouched."""
+    x = np.ascontiguousarray(audio, dtype=np.float32)
+    limit = min(10.0 ** (float(ceiling_db) / 20.0), 1.0 - 2 ** -23)
+    peak = float(_accurate_true_peaks(x, limit).max()) if len(x) else 0.0
+    if peak <= limit:
+        return x, 0.0
+    gain = float(np.nextafter(np.float32(limit / peak * 10.0 ** (-0.001 / 20.0)), np.float32(0)))
+    return x * np.float32(gain), 20.0 * math.log10(gain)
 
 
 def _true_peak_limit(audio: np.ndarray, ceiling_db: float) -> tuple[np.ndarray, dict]:
@@ -1845,7 +2797,47 @@ def _true_peak_limit(audio: np.ndarray, ceiling_db: float) -> tuple[np.ndarray, 
     raise FloatingPointError("True-peak limiter did not settle under the ceiling")
 
 
-MASTER_LIMITERS = ("true_peak", "maximizer")
+def _protect_master(master, ceiling, extra, true_peak, check_peak, encode_flac, cache):
+    """The input is already normalized. Reuse protection only for those exact
+    float samples, with the same limits, math libraries and processing code."""
+    key = None
+    if cache is not None and master.dtype == np.float32:
+        key = processed.digest(["master protection", _engine_source_hash(), platform.system(), platform.machine(),
+                                scipy.__version__, np.__version__,
+                                ceiling, extra, check_peak, encode_flac, hashlib.sha256(np.ascontiguousarray(master)).hexdigest()])
+        saved = processed.load(cache, key, len(master), (1,), "protection")
+        if saved:
+            details, (audio,) = saved
+            return (master if details["untouched"] else audio), details
+    original = master
+    limited = None
+    if extra is not None:
+        master, limited = _true_peak_limit(master, extra)
+    if not np.isfinite(master).all():
+        raise FloatingPointError("Non-finite master audio")
+    limit = db_to_lin(ceiling) if ceiling is not None else math.inf
+    if encode_flac:
+        limit = min(limit, 1.0 - 2 ** -23)
+    peak = float(np.max(np.abs(master)))
+    if true_peak and ceiling is not None and check_peak:
+        peak = max(peak, db_to_lin(true_peak_dbtp(master)) * limit / db_to_lin(ceiling))
+    attenuation = 1.0
+    if peak > limit:
+        attenuation = float(np.nextafter(np.float32(limit / peak), np.float32(0)))
+        master = master * attenuation
+    safety = None
+    ceilings = [float(c) for c in (ceiling, extra) if c is not None]
+    if true_peak and ceilings:
+        master, safety = _true_peak_safety(master, min(ceilings))
+    details = {"normalize_limiter": limited, "attenuation": attenuation, "true_peak_check": safety,
+               "peak": round(true_peak_dbtp(master), 2), "untouched": master is original}
+    if key:
+        processed.save(cache, key, details, [master], "protection")
+        processed.prune(cache)
+    return master, details
+
+
+MASTER_LIMITERS = ("true_peak", "maximizer", "fixed_gain")
 
 
 def _master_limiter(master_cfg: dict[str, Any]) -> str:
@@ -1905,12 +2897,16 @@ def _sidechain_gain(key_stem: np.ndarray, sc_cfg: dict[str, Any]) -> np.ndarray 
     return (env / max(1e-8, float(np.max(env)))).astype(np.float32)
 
 
-def _wrap_loop_buffer(buf: np.ndarray, start_f: int, end_f: int) -> np.ndarray:
-    body = buf[start_f:end_f].copy()
+def _wrap_loop_buffer(buf: np.ndarray, start_f: int, end_f: int, fold: bool = False) -> np.ndarray:
+    """The loop with its tail added to its start. A tail longer than the loop is dropped past one length,
+    or with `fold` keeps coming round."""
+    body = scratch.empty(buf[start_f:end_f].shape, buf.dtype)
+    body[:] = buf[start_f:end_f]
     tail = buf[end_f:]
     if len(tail) > 0 and len(body) > 0:
-        w = min(len(body), len(tail))
-        body[:w] += tail[:w]
+        for lo in range(0, len(tail) if fold else 1, len(body)):
+            w = min(len(body), len(tail) - lo)
+            body[:w] += tail[lo:lo + w]
     return body
 
 
@@ -1979,7 +2975,7 @@ def _write_wav_atomic(path: Path, audio: np.ndarray, *, cache: bool = False) -> 
     try:
         if cache:
             with sf.SoundFile(str(tmp), "w", S, 1 if audio.ndim == 1 else audio.shape[1], "FLOAT") as f:
-                f.comment = _CACHE_MARK
+                f.comment = f"{_CACHE_MARK} {_samples_sha256(audio)}"
                 f.write(audio)
         else:
             sf.write(str(tmp), audio, S, subtype="FLOAT")
@@ -1988,6 +2984,24 @@ def _write_wav_atomic(path: Path, audio: np.ndarray, *, cache: bool = False) -> 
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+
+
+def _samples_sha256(audio: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(audio, dtype=np.float32)).hexdigest()
+
+
+def _read_cache(path: Path) -> np.ndarray | None:
+    """A cached file's samples, (frames, channels), or None when it is not there, cannot be read or no longer
+    holds what was written."""
+    try:
+        with sf.SoundFile(str(path)) as f:
+            mark = f.comment
+            if f.samplerate != S or f.subtype != "FLOAT":
+                return None
+            audio = f.read(dtype="float32", always_2d=True)
+    except (OSError, sf.LibsndfileError):
+        return None
+    return audio if mark == f"{_CACHE_MARK} {_samples_sha256(audio)}" else None
 
 
 def _cached_notes(path: Path) -> list[str] | None:
@@ -2016,28 +3030,71 @@ def _cached_raw_track(
     host_mode: str,
     host_timeout: float,
     loop_end: int | None,
-) -> tuple[np.ndarray, str, bool]:
+    check_audio: bool = True,
+    through: int | None = None,
+    cut: bool = False,
+) -> tuple[np.ndarray | None, str, bool]:
     """Return a track's raw window from .paw_cache, rendering and storing it on a miss."""
-    deps = _raw_dependencies(track)
-    key = _track_cache_key(root, track, bpm, frames, start_frame, timeline_frames,
-                           vst_host_mode=host_mode, bar_s=bar_s, loop_end=loop_end, dependencies=deps)
+    def named():
+        deps = _raw_dependencies(track, _instrument_song(root))
+        return deps, _track_cache_key(root, track, bpm, frames, start_frame, timeline_frames,
+                                      vst_host_mode=host_mode, bar_s=bar_s, loop_end=loop_end, dependencies=deps, cut=cut)
+
+    def written():
+        """When the recordings and notes the stem is printed from were last written."""
+        names = [track["source"], *project.own_sources(track)]
+        if _repair_sources(root, track):
+            others = _native_tools().current_song(root)["tracks"]
+            names += [others[name]["source"] for name in _repair_sources(root, track) if name in others]
+        stats = [project.resolve_song_asset(root, name).stat() for name in names]
+        return [(st.st_mtime_ns, st.st_size, st.st_ino) for st in stats]
+
+    deps, key = named()
+    _note_source(root, tid, track)
     c_file = cache_dir / f"{tid}_{key[:16]}.wav"
-    if use_cache and not deps.get("dynamic_sfz") and c_file.is_file():
+    if use_cache and not deps.get("dynamic_sfz") and c_file.is_file() and not c_file.is_symlink():
         try:
-            raw, sr = sf.read(str(c_file), always_2d=True, dtype="float32")
+            if not check_audio:
+                info = sf.info(str(c_file))
+                if (info.samplerate == S and info.frames == frames and info.channels == 2 and info.subtype == "FLOAT"
+                        and _cached_notes(c_file.with_suffix(".warnings")) is not None):
+                    return None, c_file.name, True
+            else:
+                raw = _read_cache(c_file)  # a damaged stem is printed again below
+                if (raw is not None and raw.shape == (frames, 2) and np.isfinite(raw).all()
+                        and _cached_notes(c_file.with_suffix(".warnings")) is not None):
+                    return raw, c_file.name, True
         except sf.LibsndfileError:
-            sr = 0  # an unreadable entry is rendered again below
-        if (sr == S and raw.shape == (frames, 2) and np.isfinite(raw).all()
-                and _cached_notes(c_file.with_suffix(".warnings")) is not None):
-            return raw, c_file.name, True
-    with vst_host.collect_notes() as notes:
-        raw = _render_raw_track(
-            root, track, bpm, bar_s, frames, start_frame, timeline_frames,
-            vst_host_mode=host_mode, vst_host_timeout=host_timeout, loop_end=loop_end,
-            use_cache=use_cache,
+            pass
+    if through is not None and through < frames:
+        return _cached_raw_track(
+            root, cache_dir, tid, track, bpm, bar_s, through, 0, through, use_cache=use_cache,
+            host_mode=host_mode, host_timeout=host_timeout, loop_end=min(through, loop_end or through), check_audio=check_audio,
+            # A print that stops before the loop end has nothing to cut.
+            cut=cut and through >= (loop_end or through),
         )
-    if raw.shape != (frames, 2):
-        raise ValueError(f"Unexpected frame count or channels for track '{tid}'")
+    for _attempt in range(3):
+        before = written()
+        with vst_host.collect_notes() as notes:
+            raw = _render_raw_track(
+                root, track, bpm, bar_s, frames, start_frame, timeline_frames,
+                vst_host_mode=host_mode, vst_host_timeout=host_timeout, loop_end=loop_end,
+                use_cache=use_cache, cut=cut,
+            )
+        if raw.shape != (frames, 2):
+            raise ValueError(f"Unexpected frame count or channels for track '{tid}'")
+        # A file saved into while it was printed from: kept under the old name, the stem would be
+        # played for the old content ever after. Print again from what is there now.
+        deps, now = named()
+        if now == key and written() == before:
+            break
+        key, c_file = now, cache_dir / f"{tid}_{now[:16]}.wav"
+        _note_source(root, tid, track)
+    else:
+        raise ValueError(f"The notes or audio of track '{tid}' kept changing while it was printed; render again")
+    if running_code.changed():
+        # The update may have reached a child process or a late import, so this stem serves this render only.
+        c_file = cache_dir / f"{tid}_{uuid.uuid4().hex[:16]}.wav"
     # Kept beside the audio, so that reading it from the cache repeats them. Written first and
     # swapped in whole: a cached stem never has half a note, or one left from an earlier render.
     said = c_file.with_suffix(".warnings")
@@ -2079,7 +3136,7 @@ def _range_sidechain_gain(
     rendered over the whole timeline (the cache entry a full render shares) and
     its follower is cached, so a repeated preview reads only its window.
     """
-    deps = _raw_dependencies(track)
+    deps = _raw_dependencies(track, _instrument_song(root))
     raw_key = _track_cache_key(root, track, bpm, timeline_frames, 0, timeline_frames,
                                vst_host_mode=host_mode, bar_s=bar_s, loop_end=None, dependencies=deps)
     spec = json.dumps({
@@ -2093,11 +3150,9 @@ def _range_sidechain_gain(
     }, sort_keys=True, default=str)
     env_file = cache_dir / f"{tid}_sidechain_{hashlib.sha256(spec.encode('utf-8')).hexdigest()[:16]}.wav"
     if use_cache and not deps.get("dynamic_sfz") and env_file.is_file():
-        try:
-            gain, sr = sf.read(str(env_file), start=start_frame, stop=start_frame + frames, dtype="float32")
-        except sf.LibsndfileError:
-            sr = 0  # an unreadable entry is computed again below
-        if sr == S and gain.shape == (frames,) and np.isfinite(gain).all():
+        whole = _read_cache(env_file)  # a damaged entry is computed again below
+        gain = np.zeros(0) if whole is None else np.ascontiguousarray(whole[start_frame : start_frame + frames, 0])
+        if gain.shape == (frames,) and np.isfinite(gain).all():
             return gain, {env_file.name}
     raw, raw_name, _hit = _cached_raw_track(
         root, cache_dir, tid, track, bpm, bar_s, timeline_frames, 0, timeline_frames,
@@ -2107,7 +3162,8 @@ def _range_sidechain_gain(
     if gain is None:
         # A silent key ducks nothing: a factor of exactly one.
         return np.zeros(frames, dtype=np.float32), {raw_name}
-    _write_wav_atomic(env_file, gain, cache=True)
+    if not running_code.changed():
+        _write_wav_atomic(env_file, gain, cache=True)
     return np.ascontiguousarray(gain[start_frame : start_frame + frames]), {raw_name, env_file.name}
 
 
@@ -2117,6 +3173,20 @@ def _host_failure_is_partial(track: dict[str, Any], host_mode: str) -> bool:
     chain = track.get("fx") or []
     hosted_fx = isinstance(chain, str) or any("vst_path" in stage or "vst" in stage for stage in chain)
     return host_mode == "process" and (instrument or hosted_fx)
+
+
+_TRACK_ERRORS = (RuntimeError, ValueError, OSError, FloatingPointError)
+
+
+def _track_reason(root: Path, track: dict[str, Any], exc: Exception) -> str:
+    """Why a track could not be rendered: files of the song are named from the song, and so is its instrument."""
+    text = str(exc) or type(exc).__name__
+    for base in {str(root), str(root.resolve()), root.as_posix(), str(root).replace("\\", "\\\\")}:
+        text = re.sub(re.escape(base) + r"(?:\\{1,2}|/)", "", text)
+    name = re.split(r"[\\/]", str((track.get("engine") or {}).get("path") or ""))[-1]
+    if name and name not in text:
+        text += f" (instrument file {name})"
+    return text
 
 
 def _track_gain_pan(track: dict[str, Any], raw: np.ndarray, bar_s: float, start_frame: int) -> np.ndarray:
@@ -2131,7 +3201,7 @@ def _track_gain_pan(track: dict[str, Any], raw: np.ndarray, bar_s: float, start_
 
 
 def _render_name(name: str) -> str:
-    if (not name or name.endswith((".", " ")) or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+    if (not name or name == ".store" or name.endswith((".", " ")) or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
             or re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", name, re.I)):
         raise ValueError(f"Invalid render name: {name!r}")
     return name
@@ -2163,12 +3233,97 @@ def _null_residual(master: np.ndarray, parts: list[np.ndarray]) -> float:
     ]))
 
 
-def _song_fingerprint(root, song, active):
+# While a render runs: what each track's notes or audio held when a stem of it was looked up or printed.
+_SOURCES_USED: contextvars.ContextVar[dict | None] = contextvars.ContextVar("paw_sources_used", default=None)
+
+
+def _source_label(tid: str, track: dict) -> str:
+    return f"the {'notes' if track.get('kind') == 'midi' else 'audio'} of track {tid}"
+
+
+def _clip_label(tid: str, name: str) -> str:
+    return f"the recording {name} of track {tid}"
+
+
+def _note_source(root: Path, tid: str, track: dict) -> None:
+    used = _SOURCES_USED.get()
+    if used is not None:
+        for label, name in [(_source_label(tid, track), track["source"]),
+                            *((_clip_label(tid, name), name) for name in project.own_sources(track))]:
+            used.setdefault(label, set()).add(project.file_sha256(project.resolve_song_asset(root, name)))
+
+
+def _render_inputs(root: Path, song: dict) -> dict:
+    """The files a render of `song` is made from, besides song.json itself: what to call each, and what it
+    holds. One that cannot be read now is left out; where the render needs it, it says so itself."""
+    found: dict[str, Any] = {}
+
+    def add(label, work):
+        try:
+            value = work()
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError, AttributeError, StopIteration):
+            return
+        if value:
+            found[label] = json.loads(json.dumps(value))
+
+    tracks = song.get("tracks") or {}
+    chains = []
+    for tid, track in tracks.items():
+        add(_source_label(tid, track), lambda: project.file_sha256(project.resolve_song_asset(root, track["source"])))
+        for name in project.own_sources(track):
+            add(_clip_label(tid, name), lambda: project.file_sha256(project.resolve_song_asset(root, name)))
+        add(f"the instrument or plug-ins of track {tid}", lambda: _raw_dependencies(track))
+        add(f"the recordings track {tid} is repaired against", lambda: _repair_sources(root, track))
+        chains.append((f"track {tid}", track.get("fx")))
+    master = song.get("master") or {}
+    for where, chain in [(f"return {name}", bus.get("chain")) for name, bus in (song.get("returns") or {}).items()] + [
+            ("the master", master.get("fx"))]:
+        if chain:
+            add(f"the plug-ins of {where}", lambda: _raw_dependencies({"engine": {}, "fx": chain}))
+            chains.append((where, chain))
+    for where, chain in chains:
+        if _has_native(chain):
+            add(f"the files of the tools on {where}", lambda: _native_tools().data_hashes(root, song, chain))
+    reference = master.get("reference")
+    if isinstance(reference, dict) and reference.get("path"):
+        add("the reference recording", lambda: project.file_sha256(_reference_path(root, str(reference["path"]))))
+    return found
+
+
+def _reference_path(root: Path, name: str) -> Path:
+    path = Path(name)
+    return path if path.is_absolute() else project.resolve_song_asset(root, name)
+
+
+def _song_fingerprint(root, song, active, digest=None):
+    digest = digest or project.file_sha256
     assets = {
-        tid: project.file_sha256(project.resolve_song_asset(root, song["tracks"][tid]["source"]))
+        tid: digest(project.resolve_song_asset(root, song["tracks"][tid]["source"]))
         for tid in active
     }
+    for tid in active:
+        for name in project.own_sources(song["tracks"][tid]):
+            assets[f"{tid}:{name}"] = digest(project.resolve_song_asset(root, name))
+        assets.update(_repair_sources(root, song["tracks"][tid], digest))
+    chained = [t.get("fx") for t in (song.get("tracks") or {}).values()]
+    chained += [r.get("chain") for r in (song.get("returns") or {}).values()]
+    chained.append((song.get("master") or {}).get("fx"))
+    for chain in chained:
+        if _has_native(chain):
+            assets.update(_native_tools().data_hashes(root, song, chain))
     return hashlib.sha256(json.dumps([song, assets], sort_keys=True).encode()).hexdigest()
+
+
+def _as_heard(value):
+    """A song with what can be written two ways written one way: a control put back where it was may come
+    back as -14 for -14.0, or with a switch that was never named now named off."""
+    if isinstance(value, dict):
+        return {key: _as_heard(item) for key, item in value.items() if not (key in ("mute", "solo", "bypass") and item is False)}
+    if isinstance(value, list):
+        return [_as_heard(item) for item in value]
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
 
 
 def _check_unchecked_render(root: Path, song: dict[str, Any], mix: dict[str, Any], tag: str) -> None:
@@ -2184,6 +3339,7 @@ def _check_unchecked_render(root: Path, song: dict[str, Any], mix: dict[str, Any
         return  # a range render was cut on request
     warnings = _cut_warnings(_content_past_end(
         root, _sounding_tracks(song["tracks"]), bpm, bar_s, end_frame, master=song.get("master"),
+        returns=song.get("returns"),
     ))
     if warnings:
         raise ValueError(
@@ -2191,6 +3347,21 @@ def _check_unchecked_render(root: Path, song: dict[str, Any], mix: dict[str, Any
             + ". Raise bars or shorten the clip and render again, or run "
             f"`daw render --tag {tag} --allow-truncation` to accept the cut, then export again."
         )
+
+
+def _tempo_notes(root: Path, song: dict, tracks: dict) -> list[str]:
+    return [
+        f"Track '{tid}': {message}"
+        for tid, track in _sounding_tracks(tracks).items() if track.get("kind") == "midi"
+        for message in [project.midi_tempo_warning(project.resolve_song_asset(root, track["source"]), song)] if message
+    ]
+
+
+def export_warnings(song_dir: Path) -> list[str]:
+    """What a project export has to say about the song beyond the path it wrote."""
+    root = Path(song_dir).resolve()
+    song = project.load_song(root)
+    return _tempo_notes(root, song, song["tracks"])
 
 
 def _export_files(root: Path, tag: str) -> dict[str, Path]:
@@ -2202,6 +3373,7 @@ def _export_files(root: Path, tag: str) -> dict[str, Path]:
         raise ValueError("Render is being published. Retry the export when it finishes.")
     if not receipt.is_file():
         render_song(root, tag=tag, encode_flac=False, measure_loudness=False, final=True)
+    storage.restore(root, tag)
     mix = json.loads(receipt.read_text(encoding="utf-8"))
     if mix.get("partial") or mix.get("track_errors"):
         raise ValueError("Cannot export a partial render. Fix the failed tracks and render again.")
@@ -2213,6 +3385,20 @@ def _export_files(root: Path, tag: str) -> dict[str, Path]:
     if (not set(mix["track_stats"]).issubset(song["tracks"])
             or mix.get("song_sha256") != _song_fingerprint(root, song, mix["track_stats"])):
         raise ValueError("Render is stale. Render the current song again before exporting.")
+    if mix.get("changed_during_render"):
+        raise ValueError(f"Render is stale: {', '.join(mix['changed_during_render'])} changed while it ran. "
+                         "Render the current song again before exporting.")
+    made_from = mix.get("inputs")
+    reference = (song.get("master") or {}).get("reference")
+    if made_from is None and isinstance(reference, dict) and reference.get("path"):
+        raise ValueError("Render is stale: it does not say which reference recording it used. Render the current "
+                         "song again before exporting.")
+    if made_from:
+        now = _render_inputs(root, song)
+        moved = [label for label, value in made_from.items() if label in now and now[label] != value]
+        if moved:
+            raise ValueError(f"Render is stale: {', '.join(moved)} changed since. Render the current song again "
+                             "before exporting.")
     if "truncation_accepted" not in mix:
         _check_unchecked_render(root, song, mix, tag)
     files = {}
@@ -2229,31 +3415,138 @@ def _export_files(root: Path, tag: str) -> dict[str, Path]:
     return files
 
 
-def _publish_render(folder, stems, returns, master, receipt):
+def _flac_samples(master, chain, start: int, warnings: list[str]):
+    """What the 24-bit file holds: the master dithered in the sound core, once.
+    The float WAV beside it is left as it is."""
+    for stage in chain if isinstance(chain, list) else [chain]:
+        if (isinstance(stage, dict) and stage.get("fx") == "paw:dither" and not stage.get("bypass")
+                and str((stage.get("params") or {}).get("bits", "16")) != "off"):
+            return master
+    steps = master.astype(np.float64) * 2 ** 23
+    if np.array_equal(steps, np.rint(steps)):
+        return master
+    try:
+        import finishing
+
+        return finishing.finish(master, bits=24, dc=False, start=start)
+    except ImportError:
+        return master  # a copy of the engine without the sound core
+    except RuntimeError as exc:
+        warnings.append(f"master.flac was written without dither: {exc}")
+        return master
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _published(folder: Path) -> dict[str, Any]:
+    """What the receipt in a render folder says each file holds."""
+    try:
+        files = json.loads((folder / "render_receipt.json").read_text(encoding="utf-8"))["files"]
+        return files if isinstance(files, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _publish_render(folder, stems, returns, master, receipt, flac=None):
     """Finish every fallible encoder first. Install the receipt last, rolling
     back file replacements on failure. Preserve unrelated files such as AI masters.
+    A file that already holds these samples, as the receipt beside it says, stays.
     """
     folder.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".render-") as work:
-        stage = Path(work) / "new"
-        backup = Path(work) / "old"
-        for subdir, group in (("stems", stems), ("returns", returns)):
-            for name, audio in group.items():
-                _write_wav_atomic(stage / subdir / f"{name}.wav", audio)
-        _write_wav_atomic(stage / "master.wav", master)
+    with scratch.owned(folder.parent, ".render-") as work, \
+            ThreadPoolExecutor(max_workers=max(2, _render_workers())) as hashers:
+        stage = work / "new"
+        backup = work / "old"
+        stage.mkdir()
+        before = _published(folder)
+        audio = {"master.wav": master}
+        audio |= {f"{subdir}/{name}.wav": samples for subdir, group in (("stems", stems), ("returns", returns))
+                  for name, samples in group.items()}
         if receipt["master_flac"]:
-            _encode_flac_24(stage / "master.wav", stage / "master.flac")
+            audio["master.flac"] = master if flac is None else flac
+        kept: dict[str, tuple[dict[str, Any], tuple[int, int, int]]] = {}
+        files_of: dict[str, dict[str, Any]] = {}
+
+        def write(rel):
+            if rel == "master.flac":
+                source = stage / "master.wav"
+                if audio[rel] is not master or not source.is_file():
+                    source = work / "flac.wav"
+                    _write_wav_atomic(source, audio[rel])
+                (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+                _encode_flac_24(source, stage / rel)
+            else:
+                _write_wav_atomic(stage / rel, audio[rel])
+            # Hashed while the next file is written, so a render waits little for its receipt.
+            files_of[rel]["sha256"] = hashers.submit(project.file_sha256, stage / rel)
+
+        def stays(rel) -> bool:
+            old, target = before.get(rel), folder / rel
+            files_of[rel] = {"samples": _samples_sha256(audio[rel])}
+            stamp = _file_stamp(target)
+            if (not isinstance(old, dict) or old.get("samples") != files_of[rel]["samples"] or stamp is None
+                    or target.is_symlink() or stamp[1] != old.get("bytes") or project.file_sha256(target) != old.get("sha256")):
+                return False
+            kept[rel] = (old, stamp)
+            files_of[rel] = old
+            return True
+
+        changed = [rel for rel, same in zip(audio, list(hashers.map(stays, audio))) if not same]
+        stems_changed = [rel for rel in changed if rel != "master.flac"]
+        # The master first: the FLAC is often made from it.
+        if "master.wav" in stems_changed:
+            write(stems_changed.pop(stems_changed.index("master.wav")))
+
+        def write_stems():
+            for rel in stems_changed:
+                write(rel)
+
+        if "master.flac" in changed and _render_workers() > 1:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                encoded = pool.submit(write, "master.flac")
+                write_stems()
+                encoded.result()
+        else:
+            write_stems()
+            if "master.flac" in changed:
+                write("master.flac")
+
+        def entry(rel):
+            if rel in kept:
+                return files_of[rel]
+            return {"sha256": files_of[rel]["sha256"].result(), "bytes": (stage / rel).stat().st_size,
+                    "samples": files_of[rel]["samples"]}
+
+        receipt["files"] = {rel: entry(rel) for rel in sorted(audio, key=Path)}
         manifest = Path("render_receipt.json")
         (stage / manifest).write_text(
             json.dumps(receipt, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n"
         )
-        files = [p.relative_to(stage) for p in stage.rglob("*.wav")]
-        files.extend([Path("master.flac"), manifest])
         folder.mkdir(exist_ok=True)
         installed = []
         from publication import publish
         with publish(folder, recover=True) as transaction:
             try:
+                # A file left in place has to be the one that was looked at; if another render
+                # or a clean-up has touched it since, it is written after all.
+                for rel, (_old, stamp) in list(kept.items()):
+                    if _file_stamp(folder / rel) != stamp:
+                        wanted = receipt["files"][rel]
+                        del kept[rel]
+                        files_of[rel] = {"samples": wanted["samples"]}
+                        write(rel)
+                        receipt["files"][rel] = entry(rel)
+                        (stage / manifest).write_text(
+                            json.dumps(receipt, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n"
+                        )
+                files = [p.relative_to(stage) for p in stage.rglob("*.wav")]
+                files.extend([manifest] if "master.flac" in kept else [Path("master.flac"), manifest])
                 for rel in files:
                     target = folder / rel
                     target.parent.mkdir(exist_ok=True)
@@ -2279,6 +3572,137 @@ def _publish_render(folder, stems, returns, master, receipt):
                         (folder / rel).unlink(missing_ok=True)
                 transaction.rolled_back = True
                 raise
+            storage.released(folder)
+
+
+def _require_effects(song: dict, tracks_only: bool) -> None:
+    """Stop before anything is rendered when the FFmpeg part an older effect needs is missing.
+    Only the chains this render runs count."""
+    tracks = song.get("tracks") or {}
+    heard = _sounding_tracks(tracks)
+    sent: set[str] = set()
+    for track in heard.values():
+        auto = track.get("automation")
+        lanes = (auto.get("sends") if isinstance(auto, dict) else None) or {}
+        sent |= set(track.get("sends") or {}) | {bus for bus, points in lanes.items() if points}
+    keys = _key_sources(song) & set(tracks)
+    if keys and (_live_native_tracks(song) or _whole_mix(song)):
+        heard |= {tid: tracks[tid] for tid in keys}
+    chains = [t.get("fx") for t in heard.values()]
+    chains += [r.get("chain") for bus, r in (song.get("returns") or {}).items() if bus in sent]
+    if not tracks_only:
+        chains.append((song.get("master") or {}).get("fx"))
+    for chain in filter(None, chains):
+        for stage in _built_in_stages(chain):
+            if stage["fx"] in classic_fx.FFMPEG_EFFECTS and not stage.get("bypass"):
+                classic_fx.require(stage["fx"])
+
+
+def _trim_prints(root: Path, song: dict, tid: str, keep: str) -> None:
+    cache = root / ".paw_cache"
+    entries = []
+    try:
+        for path in cache.glob("*.wav"):
+            if re.fullmatch(re.escape(tid) + r"_[a-f0-9]{16}\.wav", path.name) and not path.is_symlink():
+                info = path.stat()
+                if info.st_nlink == 1:
+                    entries.append((info.st_mtime, path))
+        if len(entries) <= 4:
+            return
+        protected = {keep}
+        for file in (root / "renders").glob("*/render_receipt.json"):
+            receipt = json.loads(file.read_text(encoding="utf-8"))
+            for key in ("raw_files", "raw_returns"):
+                protected.update(Path(name).name for name in receipt.get(key, {}).values())
+        protected.update(path.name for _, path in sorted(entries, reverse=True)[:4])
+        sources = {project.resolve_song_asset(root, name) for t in song["tracks"].values() for name in (t["source"], *project.own_sources(t))}
+        reference = ((song.get("master") or {}).get("reference") or {}).get("path")
+        if reference:
+            sources.add((root / reference).resolve())
+        for mtime, path in entries:
+            if (path.name not in protected and path not in sources and time.time() - mtime >= CACHE_COLD_S
+                    and _is_cache_entry(path) and path.stat().st_mtime == mtime):
+                path.unlink()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+
+
+def _print_window(song: dict) -> tuple[float, float, int, int | None, bool]:
+    """Tempo, bar length, frames, loop end and whether the loop end cuts, of one track's print."""
+    bpm = float(song["bpm"])
+    bar_s = midi_ops.beats_per_bar(tuple(song.get("time_signature", [4, 4]))) * (60.0 / bpm)
+    loop = song.get("loop") or {}
+    if not loop.get("enabled"):
+        return bpm, bar_s, _song_end_frame(song, bar_s), None, False
+    bars = float(loop["end_bar"] if loop.get("end_bar") is not None else song["bars"])
+    tail = float(loop.get("tail_wrap_s", 2))
+    if not 0 <= float(loop.get("start_bar", 0)) < bars <= song["bars"] or tail < 0:
+        raise ValueError("Invalid loop range or tail")
+    return bpm, bar_s, max(1, round((bars * bar_s + tail) * S)), round(bars * bar_s * S), loop.get("past_end") == "cut"
+
+
+def print_name(song_dir: Path, tid: str) -> str:
+    """The name the track's print has in .paw_cache as the song has it now. Nothing is rendered."""
+    root = Path(song_dir).resolve()
+    song = project.load_song(root)
+    native = _native_tools()
+    track = native.printed_track(project.get_track(song, _render_name(tid)))
+    bpm, bar_s, frames, end, cut = _print_window(song)
+    host, _ = vst_host.resolve_mode(None)
+    with native.song_data(root, song):
+        key = _track_cache_key(root, track, bpm, frames, 0, frames, vst_host_mode=host, bar_s=bar_s,
+                               loop_end=end, dependencies=_raw_dependencies(track), cut=cut)
+    return f"{tid}_{key[:16]}.wav"
+
+
+def render_track(
+    song_dir: Path, tid: str, *, song: dict | None = None, stop: int | None = None, check_audio: bool = True,
+    through: int | None = None,
+) -> dict:
+    """Print one track for Live, even if muted, stopping before stage `stop` or the live tools."""
+    root = Path(song_dir).resolve()
+    if song is None:
+        song = project.load_song(root)
+    track = project.get_track(song, _render_name(tid))
+    if track.get("locked") and project.compute_track_lock_sha256(root, track) != track.get("lock_sha256"):
+        raise ValueError(f"Locked track integrity check failed: {tid}")
+    lost = [clip for clip in track.get("clips") or [] if project.lost_recording(root, clip)]
+    if lost:
+        kept = [clip for clip in track["clips"] if not project.lost_recording(root, clip)]
+        # An empty list would play the track's recording. A clip of no length plays nothing.
+        track = dict(track, clips=kept or [{"start_bar": 0.0, "trim_end_s": 0.0}])
+    native = _native_tools()
+    chain = track.get("fx") or []
+    if stop is not None and (type(stop) is not int or not 0 <= stop <= (len(chain) if isinstance(chain, list) else 0)):
+        raise ValueError("Invalid stage to stop before")
+    if through is not None and (type(through) is not int or through <= 0):
+        raise ValueError("Invalid last frame for the print")
+    printed = native.printed_track(track, stop)
+    bpm, bar_s, frames, end, cut = _print_window(song)
+    host, _ = vst_host.resolve_mode(None)
+    timeout = vst_host.resolve_timeout(None) if host == "process" else vst_host.DEFAULT_TIMEOUT
+    cache = root / ".paw_cache"
+    with native.song_data(root, song):
+        _, name, hit = _cached_raw_track(
+            root, cache, tid, printed, bpm, bar_s, frames, 0, frames, use_cache=True,
+            host_mode=host, host_timeout=timeout, loop_end=end, check_audio=check_audio, through=through, cut=cut,
+        )
+    path = cache / name
+    if hit:
+        if path.stat().st_nlink == 1:
+            os.utime(path)
+    else:
+        _trim_prints(root, song, tid, name)
+    result = {
+        "file": name, "cached": hit, "printed": native.live_start(chain) if stop is None else stop,
+        "warnings": _cached_notes(path.with_suffix(".warnings")) or [],
+    }
+    if lost:
+        result["missing"] = [{"clip": clip.get("id"), "source": clip["source"]} for clip in lost]
+    if through is not None and through < frames and sf.info(path).frames == through:
+        result["through"] = through
+        result["total"] = frames
+    return result
 
 
 def render_song(
@@ -2296,12 +3720,52 @@ def render_song(
     *,
     final: bool = False,
     allow_truncation: bool = False,
+    tracks_only: bool = False,
+    refuse_cut: bool = True,
+) -> dict[str, Any]:
+    # One reading of the song for the whole render: whatever is saved while it runs belongs to the next one.
+    song = project.load_song(Path(song_dir).resolve())
+    try:
+        import native_tools
+    except ModuleNotFoundError as error:
+        if error.name != "native_tools":
+            raise
+        data = contextlib.nullcontext()  # a song that needs the built-in tools stops where it uses them
+    else:
+        data = native_tools.song_data(song_dir, song)
+    root = Path(song_dir).resolve()
+    scratch.sweep(root / "renders", ".render-")  # what a stopped export had staged
+    # Big arrays lie in files of this render, and no part it uses is dropped while it runs.
+    with data, scratch.use(root), processed.session(root):
+        return _render_song(
+            song_dir, song, tag, use_cache, encode_flac, measure_loudness, start_bar, end_bar, preroll_s,
+            master_override, vst_host_mode, vst_host_timeout, final=final, allow_truncation=allow_truncation,
+            tracks_only=tracks_only, refuse_cut=refuse_cut,
+        )
+
+
+def _render_song(
+    song_dir: Path,
+    song: dict[str, Any],
+    tag: str = "latest",
+    use_cache: bool = True,
+    encode_flac: bool = True,
+    measure_loudness: bool = True,
+    start_bar: float | None = None,
+    end_bar: float | None = None,
+    preroll_s: float = 0.0,
+    master_override: dict[str, Any] | None = None,
+    vst_host_mode: str | None = None,
+    vst_host_timeout: float | None = None,
+    *,
+    final: bool = False,
+    allow_truncation: bool = False,
+    tracks_only: bool = False,
     refuse_cut: bool = True,
 ) -> dict[str, Any]:
     root = Path(song_dir).resolve()
     host_mode, host_source = vst_host.resolve_mode(vst_host_mode)
     host_timeout = vst_host.resolve_timeout(vst_host_timeout) if host_mode == "process" else vst_host.DEFAULT_TIMEOUT
-    song = project.load_song(root)
     if master_override is not None:
         # Candidate renders evaluate a master proposal without touching song.json.
         if not isinstance(master_override, dict):
@@ -2310,6 +3774,7 @@ def render_song(
         song["master"] = master_override
     project.verify_locks(root)
     _render_name(tag)
+    _require_effects(song, tracks_only)
     for group in (song.get("tracks", {}), song.get("returns") or {}):
         if len({_render_name(name).casefold() for name in group}) != len(group):
             raise ValueError("Render names must be distinct ignoring case")
@@ -2350,6 +3815,13 @@ def render_song(
     loop_enabled = bool(loop_cfg.get("enabled", False))
 
     loop_trim: tuple[int, int] | None = None
+    # A loop export that cuts ends where the loop ends and wraps only what rings on. New songs' loops are
+    # saved with that choice; a loop saved without one keeps ringing over, as it sounded before.
+    current = project.sound_of(song) >= project.EXPORT_SOUND
+    past_end = loop_cfg.get("past_end") or "ring"
+    if loop_enabled and past_end not in ("cut", "ring"):
+        raise ValueError("loop.past_end must be 'cut' or 'ring'")
+    loop_cut = loop_enabled and past_end == "cut"
     if loop_enabled:
         l_start_bar = float(loop_cfg.get("start_bar", 0))
         l_end_bar = float(loop_cfg["end_bar"] if loop_cfg.get("end_bar") is not None else bars)
@@ -2404,8 +3876,10 @@ def render_song(
         out_frames = max(0, l_end_f - l_start_f)
         trim_range = loop_trim
     else:
-        out_frames = window_frames
         trim_range = (preroll_frames, window_frames) if range_requested else None
+        if range_requested and project.ceiling_in_core(song):
+            window_frames += max(0, min(CEILING_AHEAD, timeline_frames - range_end_f))
+        out_frames = window_frames
 
     tracks: dict[str, dict[str, Any]] = song.get("tracks", {})
     any_solo = any(bool(t.get("solo")) for t in tracks.values())
@@ -2415,9 +3889,9 @@ def render_song(
     # material unless the caller accepts the cut.
     truncated: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
-    if not loop_enabled and range_start_f == 0 and range_end_f == timeline_frames:
+    if not tracks_only and not loop_enabled and range_start_f == 0 and range_end_f == timeline_frames:
         truncated = _content_past_end(
-            root, _sounding_tracks(tracks), bpm, bar_s, timeline_frames, use_cache, song.get("master"),
+            root, _sounding_tracks(tracks), bpm, bar_s, timeline_frames, use_cache, song.get("master"), song.get("returns"),
         )
         warnings = _cut_warnings(truncated)
         if warnings and final and refuse_cut and not allow_truncation:
@@ -2429,6 +3903,10 @@ def render_song(
 
     cache_dir = root / ".paw_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    # Before anything is read, so that whatever is saved from here on shows at the end.
+    made_from = _render_inputs(root, song)
+    sources_used: dict[str, set] = {}
+    _SOURCES_USED.set(sources_used)
 
     rendered_tracks: list[str] = []
     cached_tracks: list[str] = []
@@ -2438,24 +3916,53 @@ def render_song(
     return_inputs: dict[str, np.ndarray] = {}
     return_specs: dict[str, dict[str, Any]] = song.get("returns") or {}
 
-    for tid, track in tracks.items():
+    native_info: dict[str, Any] | None = None
+    native_stems: dict[str, str] = {}
+    native_audio: dict[str, np.ndarray] = {}
+    raw_returns: dict[str, str] = {}
+    whole = None
+    if _whole_mix(song):
+        whole = _render_whole_mix(
+            root, cache_dir, song, bpm, bar_s, timeline_frames, l_end_f if loop_enabled else None,
+            use_cache=use_cache, host_mode=host_mode, host_timeout=host_timeout, cut=loop_cut,
+        )
+        window = slice(render_start_frame, render_start_frame + window_frames)
+        stems = {tid: np.ascontiguousarray(a[window]) for tid, a in whole["stems"].items()}
+        native_info, native_stems, raw_returns = whole["receipt"], whole["raw_files"], whole["raw_returns"]
+        rendered_tracks, cached_tracks, track_errors = whole["rendered"], whole["cached"], whole["errors"]
+    native_live = [] if whole else _live_native_tracks(song)
+    if native_live:
+        active_ids = [tid for tid, t in tracks.items() if not t.get("mute") and (not any_solo or t.get("solo"))]
+        native_audio, native_info, native_stems = _run_native_tracks(
+            root, cache_dir, song, active_ids, bpm, bar_s, timeline_frames,
+            use_cache=use_cache, host_mode=host_mode, host_timeout=host_timeout,
+            loop_end=l_end_f if loop_cut else None,
+        )
+
+    for tid, track in ({} if whole else tracks).items():
         active = (not bool(track.get("mute"))) and (not any_solo or bool(track.get("solo")))
         if not active:
             continue
         loop_end = l_end_f if loop_enabled else None
         try:
             raw, c_name, hit = _cached_raw_track(
-                root, cache_dir, tid, track, bpm, bar_s, window_frames, render_start_frame, timeline_frames,
-                use_cache=use_cache, host_mode=host_mode, host_timeout=host_timeout, loop_end=loop_end,
+                root, cache_dir, tid, _printed_track(track), bpm, bar_s, window_frames, render_start_frame, timeline_frames,
+                use_cache=use_cache, host_mode=host_mode, host_timeout=host_timeout, loop_end=loop_end, cut=loop_cut,
             )
             (cached_tracks if hit else rendered_tracks).append(tid)
             raw_files[tid] = c_name
-        except (RuntimeError, ValueError, OSError, FloatingPointError) as exc:
-            if not _host_failure_is_partial(track, host_mode):
+        except Exception as exc:
+            if not (isinstance(exc, _TRACK_ERRORS) and _host_failure_is_partial(track, host_mode)):
+                exc.failed_tracks = {tid: _track_reason(root, track, exc)}
                 raise
-            track_errors[tid] = str(exc)
+            track_errors[tid] = _track_reason(root, track, exc)
             continue
 
+        if tid in native_audio:
+            # The core starts at the top of the song; the window is a slice of it.
+            raw = np.zeros((window_frames, 2), dtype=np.float32)
+            piece = native_audio[tid][render_start_frame : render_start_frame + window_frames]
+            raw[: len(piece)] = piece
         processed = _track_gain_pan(track, raw, bar_s, render_start_frame)
         del raw
         stems[tid] = processed
@@ -2485,11 +3992,22 @@ def render_song(
         del processed
 
     master_cfg = song.get("master") or {}
-    sidechain_cfg = master_cfg.get("sidechain")
+    # In the whole mix the core has already applied it.
+    sidechain_cfg = None if whole else master_cfg.get("sidechain")
     sc_key_id = sidechain_cfg.get("key_track") if sidechain_cfg else None
     sc_gain = None
-    keep_cache = set(raw_files.values())
-    if sc_key_id in stems and (render_start_frame != 0 or window_frames != timeline_frames):
+    # Live needs every stem the core hears, also of a muted track that keys another.
+    raw_files = {**native_stems, **raw_files}
+    if loop_enabled and native_live:
+        _keep_levels_as(root, song, native_stems, raw_files)
+    keep_cache = set(raw_files.values()) | set(raw_returns.values())
+    if sc_key_id in native_audio and sc_key_id in stems and (render_start_frame != 0 or window_frames != timeline_frames):
+        gain = _sidechain_gain(_track_gain_pan(tracks[sc_key_id], native_audio[sc_key_id], bar_s, 0), sidechain_cfg)
+        sc_gain = np.zeros(window_frames, dtype=np.float32)
+        if gain is not None:
+            piece = gain[render_start_frame : render_start_frame + window_frames]
+            sc_gain[: len(piece)] = piece
+    elif sc_key_id in stems and (render_start_frame != 0 or window_frames != timeline_frames):
         sc_track = tracks[sc_key_id]
         try:
             sc_gain, sc_files = _range_sidechain_gain(
@@ -2498,70 +4016,113 @@ def render_song(
                 use_cache=use_cache, host_mode=host_mode, host_timeout=host_timeout,
             )
             keep_cache |= sc_files
-        except (RuntimeError, ValueError, OSError, FloatingPointError) as exc:
-            if not _host_failure_is_partial(sc_track, host_mode):
+        except Exception as exc:
+            if not (isinstance(exc, _TRACK_ERRORS) and _host_failure_is_partial(sc_track, host_mode)):
+                exc.failed_tracks = {sc_key_id: _track_reason(root, sc_track, exc)}
                 raise
-            track_errors[sc_key_id] = f"sidechain key over the whole song: {exc}"
+            track_errors[sc_key_id] = f"sidechain key over the whole song: {_track_reason(root, sc_track, exc)}"
             sidechain_cfg = None
 
     reference = master_cfg.get("reference")
-    inputs = [t.get("source", "") for t in tracks.values()]
+    inputs = [name for t in tracks.values() for name in (t.get("source", ""), *project.own_sources(t))]
     if isinstance(reference, dict):
         inputs.append(reference.get("path") or "")
     _prune_track_cache(cache_dir, keep_cache, sources=tuple(root / str(path) for path in inputs))
 
     if final and track_errors:
-        raise ValueError(f"Cannot publish partial final render. Failed tracks: {', '.join(track_errors)}")
+        setup = sorted({error for error in track_errors.values() if "setup.cmd" in error})
+        error = ValueError(" ".join([
+            "Cannot publish partial final render. Failed tracks: "
+            + "; ".join(f"{tid} ({why})" for tid, why in track_errors.items()),
+            *setup,
+        ]))
+        error.failed_tracks = dict(track_errors)
+        raise error
     if sidechain_cfg:
         _apply_sidechain(stems, sidechain_cfg, sc_gain)
 
     returns_out: dict[str, np.ndarray] = {}
+    if whole:
+        returns_out = {bus: np.ascontiguousarray(a[render_start_frame : render_start_frame + window_frames]) for bus, a in whole["returns"].items()}
     for bus_name, bus_spec in return_specs.items():
         if bus_name not in return_inputs:
             continue
-        wet = _apply_fx(return_inputs.pop(bus_name), bus_spec["chain"], isolated=host_mode == "process")
+        with vst_host.collect_notes() as notes:
+            wet = _apply_bus_fx(return_inputs.pop(bus_name), bus_spec["chain"], song, bus_spec, render_start_frame,
+                                isolated=host_mode == "process")
+        warnings += [f"Return '{bus_name}': {message}" for message in notes]
         wet *= db_to_lin(float(bus_spec.get("gain_db", 0.0)))
         returns_out[bus_name] = wet
         del wet
 
     # Apply loop tail-wrap uniformly to all stems and returns so sums remain exact
+    loop_notes: list[str] = []
     if loop_enabled:
+        # What still sounds where the tail ends is cut there, and said.
+        ends = [*stems.values(), *returns_out.values()] + ([whole["master"]] if whole else [])
+        last = [a[max(l_end_f, len(a) - round(0.05 * S)):] for a in ends]
+        if any(a.size and float(np.max(np.abs(a))) > 10.0 ** (AUDIBLE_DBFS / 20.0) for a in last):
+            loop_notes.append(f"Something still sounds when the loop tail ends after {tail_wrap_s:g} s and is cut "
+                              "there. Raise the loop tail to keep it.")
         for tid in list(stems):
-            stems[tid] = _wrap_loop_buffer(stems[tid], l_start_f, l_end_f)
+            stems[tid] = _wrap_loop_buffer(stems[tid], l_start_f, l_end_f, fold=current)
         for bus_name in list(returns_out):
-            returns_out[bus_name] = _wrap_loop_buffer(returns_out[bus_name], l_start_f, l_end_f)
-
-    dry_and_wet = list(stems.values()) + list(returns_out.values())
-    if dry_and_wet:
-        master = _mix_sum(dry_and_wet, np.float64, np.float32)
-    else:
-        master = np.zeros((out_frames, 2), dtype=np.float32)
-
-    master_fx_spec = master_cfg.get("fx") or []
-    if master_fx_spec:
-        master = _apply_fx(master, master_fx_spec, isolated=host_mode == "process")
-
-    master_gain_db = float(master_cfg.get("gain_db", 0.0))
-    if master_gain_db != 0.0:
-        master = master * db_to_lin(master_gain_db)
-
-    ceiling_db = master_cfg.get("ceiling_db")
-    limiter_mode = _master_limiter(master_cfg)
-    if limiter_mode == "true_peak" and ceiling_db is not None and not math.isfinite(float(ceiling_db)):
-        raise ValueError("master.ceiling_db must be a finite number or null")
-    limiter_info: dict[str, Any] | None = None
-    if ceiling_db is not None and limiter_mode == "true_peak":
-        master, limiter_info = _true_peak_limit(master, float(ceiling_db))
-    elif ceiling_db is not None:
-        lim = pedalboard.Limiter(threshold_db=float(ceiling_db), release_ms=80.0)
-        master = np.ascontiguousarray(_process_stage(lim, master.T.copy(), reset=True).T, dtype=np.float32)
-        limiter_info = {"mode": "maximizer", "ceiling_dbfs": float(ceiling_db)}
+            returns_out[bus_name] = _wrap_loop_buffer(returns_out[bus_name], l_start_f, l_end_f, fold=current)
 
     def _trim(buf: np.ndarray) -> np.ndarray:
         if trim_range is None:
             return buf
         lo, hi = trim_range
         return np.ascontiguousarray(buf[lo:hi])
+
+    if tracks_only:
+        return {"stems": {tid: _trim(a) for tid, a in stems.items()}, "returns": {bus: _trim(a) for bus, a in returns_out.items()},
+                "partial": bool(track_errors), "track_errors": track_errors}
+
+    master_fx_spec = master_cfg.get("fx") or []
+    master_gain_db = float(master_cfg.get("gain_db", 0.0))
+    if whole:
+        master = np.ascontiguousarray(whole["master"][render_start_frame : render_start_frame + window_frames])
+        if loop_enabled:
+            master = _wrap_loop_buffer(master, l_start_f, l_end_f, fold=current)
+    else:
+        dry_and_wet = list(stems.values()) + list(returns_out.values())
+        if dry_and_wet:
+            master = _mix_sum(dry_and_wet, np.float64, np.float32)
+        else:
+            master = np.zeros((out_frames, 2), dtype=np.float32)
+        if master_fx_spec:
+            # A loop's stems start at its first bar.
+            with vst_host.collect_notes() as notes:
+                master = _apply_bus_fx(master, master_fx_spec, song, master_cfg,
+                                       l_start_f if loop_enabled else render_start_frame, isolated=host_mode == "process")
+            warnings += [f"Master: {message}" for message in notes]
+        if master_gain_db != 0.0:
+            master = master * db_to_lin(master_gain_db)
+
+    ceiling_db = master_cfg.get("ceiling_db")
+    limiter_mode = _master_limiter(master_cfg)
+    if limiter_mode == "true_peak" and ceiling_db is not None and not math.isfinite(float(ceiling_db)):
+        raise ValueError("master.ceiling_db must be a finite number or null")
+    limiter_info: dict[str, Any] | None = None
+    ends = ceiling_stage(song, bool(whole))["stage"]
+    if ends == "core_limiter" and whole:
+        limiter_info = {"mode": "true_peak", "ceiling_dbtp": float(ceiling_db), "in": "core"}
+    elif ends == "core_limiter":
+        limited = _ceiling_in_core(master, song)
+        limiter_info = {"mode": "true_peak", "ceiling_dbtp": float(ceiling_db), "in": "core"} | _ceiling_held(master, limited)
+        master = limited
+    elif ends == "true_peak":
+        if project.ceiling_in_core(song):
+            warnings.append("This copy of the engine has no sound core, so the ceiling is the older limiter.")
+        master, limiter_info = _true_peak_limit(master, float(ceiling_db))
+    elif ends == "fixed_gain":
+        # The one gain is worked out below, once the loudness target has had its say.
+        limiter_info = {"mode": "fixed_gain", "ceiling_dbtp": float(ceiling_db), "gain_db": 0.0}
+    elif ends != "none":
+        lim = classic_fx.Limiter(threshold_db=float(ceiling_db), release_ms=80.0)
+        master = np.ascontiguousarray(_process_stage(lim, master.T.copy(), reset=True).T, dtype=np.float32)
+        limiter_info = {"mode": "maximizer", "ceiling_dbfs": float(ceiling_db)}
 
     if trim_range is not None:
         for tid in list(stems):
@@ -2574,9 +4135,7 @@ def render_song(
     reference_applied = False
     reference_cfg = master_cfg.get("reference")
     if isinstance(reference_cfg, dict) and reference_cfg.get("path"):
-        ref_path = Path(str(reference_cfg["path"]))
-        if not ref_path.is_absolute():
-            ref_path = project.resolve_song_asset(root, str(reference_cfg["path"]))
+        ref_path = _reference_path(root, str(reference_cfg["path"]))
         if not ref_path.is_file():
             raise FileNotFoundError(f"Reference audio not found: {ref_path}")
         ref_audio = compare.decode(ref_path, range_start_f / S, len(master) / S)
@@ -2600,55 +4159,53 @@ def render_song(
         target_lufs = float(target_raw)
     normalized = bool(normalize_flag and target_lufs is not None)
     normalize_gain_db: float | None = None
+    measured_audio = reading = None
+
+    def measure(audio):
+        nonlocal measured_audio, reading
+        if audio is not measured_audio:
+            reading = compare.loudness(audio)
+            measured_audio = audio
+        return reading
+
     if normalized:
-        pre = compare.loudness(master)
+        pre = measure(master)
         cur_lufs = float(pre["lufs"])
         # EBU R128's absolute gate and sub-400 ms readings are not a gain target.
         if len(master) < round(0.4 * S) or not math.isfinite(cur_lufs) or cur_lufs <= -70.0:
             normalize_gain_db = 0.0
         else:
             normalize_gain_db = float(target_lufs) - cur_lufs
-            master = master * db_to_lin(normalize_gain_db)
+            if normalize_gain_db:
+                master = master * db_to_lin(normalize_gain_db)
     tp_cfg = master_cfg.get("true_peak_ceiling_dbtp", -1.0)
-    normalize_tp_info: dict[str, Any] | None = None
+    tp_ceiling = None
     if normalized and tp_cfg is not None:
         if isinstance(tp_cfg, bool) or not isinstance(tp_cfg, (int, float)) or not math.isfinite(float(tp_cfg)):
             raise ValueError("master.true_peak_ceiling_dbtp must be a finite number or null")
         tp_ceiling = float(tp_cfg)
-        if limiter_mode == "true_peak":
-            master, normalize_tp_info = _true_peak_limit(master, tp_ceiling)
-            tp_after = -math.inf
-        else:
-            tp_after = float(compare.loudness(master)["true_peak"])
-        if tp_after > tp_ceiling:
-            lim = pedalboard.Limiter(threshold_db=tp_ceiling, release_ms=80.0)
+        if limiter_mode == "maximizer" and float(measure(master)["true_peak"]) > tp_ceiling:
+            lim = classic_fx.Limiter(threshold_db=tp_ceiling, release_ms=80.0)
             master = np.ascontiguousarray(
                 _process_stage(lim, np.ascontiguousarray(master.T, dtype=np.float32), reset=True).T, dtype=np.float32
             )
-            tp_check = float(compare.loudness(master)["true_peak"])
+            tp_check = float(measure(master)["true_peak"])
             if tp_check > tp_ceiling:
                 master = master * db_to_lin(tp_ceiling - tp_check)
 
-    # The limiter applies makeup gain, and matching/normalization follow it.
-    # Apply one final linked attenuation, shared by WAV and integer FLAC.
-    if not np.isfinite(master).all():
-        raise FloatingPointError("Non-finite master audio")
-    limit = db_to_lin(ceiling_db) if ceiling_db is not None else math.inf
-    if encode_flac:
-        limit = min(limit, 1.0 - 2 ** -23)
-    peak = float(np.max(np.abs(master)))
-    if limiter_mode == "true_peak" and ceiling_db is not None and (reference_applied or normalized):
-        peak = max(peak, db_to_lin(true_peak_dbtp(master)) * limit / db_to_lin(ceiling_db))
-    attenuation = 1.0
-    if peak > limit:
-        attenuation = float(np.nextafter(np.float32(limit / peak), np.float32(0)))
-        master *= attenuation
-    safety_info: dict[str, Any] | None = None
-    if limiter_mode == "true_peak":
-        # The tightest ceiling in force: the master's own, and the one normalising adds.
-        ceilings = [float(c) for c in (ceiling_db, tp_cfg if normalized else None) if c is not None]
+    true_peak = limiter_mode in ("true_peak", "fixed_gain")
+    if limiter_mode == "fixed_gain":
+        ceilings = [float(c) for c in (ceiling_db, tp_ceiling) if c is not None]
         if ceilings:
-            master, safety_info = _true_peak_safety(master, min(ceilings))
+            master, gain_db = _fixed_gain(master, min(ceilings))
+            if limiter_info is not None:
+                limiter_info["gain_db"] = gain_db
+        tp_ceiling = None
+    reuse = use_cache and true_peak and (ceiling_db is not None or tp_ceiling is not None)
+    master, protection = _protect_master(master, ceiling_db, tp_ceiling if true_peak else None, true_peak,
+                                          reference_applied or normalized, encode_flac, root if reuse else None)
+    attenuation = protection["attenuation"]
+    safety_info = protection["true_peak_check"]
     master_info = {
         "peak_gain_db": float(compare.db(attenuation)),
         "gain_db": master_gain_db,
@@ -2659,7 +4216,7 @@ def render_song(
         "normalize_gain_db": normalize_gain_db,
         "true_peak_ceiling_dbtp": master_cfg.get("true_peak_ceiling_dbtp"),
         "limiter": limiter_info,
-        "normalize_limiter": normalize_tp_info,
+        "normalize_limiter": protection["normalize_limiter"],
         "true_peak_check": safety_info,
     }
 
@@ -2702,7 +4259,9 @@ def render_song(
             "interior_bar_max_abs": round(interior_max, 6),
         }
 
-    loudness_info = _measure_loudness(master) if measure_loudness else None
+    loudness_info = None
+    if measure_loudness:
+        loudness_info = _loudness_report(reading) if master is measured_audio else _measure_loudness(master)
 
     range_info = {
         "start_bar": start_bar_v,
@@ -2718,9 +4277,18 @@ def render_song(
         "trimmed": bool(trim_range is not None),
     }
 
+    song_sha256 = _song_fingerprint(root, song, stems)
+    now = _render_inputs(root, song)
+    changed = [label for label in dict.fromkeys([*made_from, *now])
+               if now.get(label) != made_from.get(label)
+               or (label in sources_used and sources_used[label] != {made_from.get(label)})]
+    changed_note = [f"Changed while the render ran: {', '.join(changed)}. Render again."] if changed else []
+    tempo_notes = _tempo_notes(root, song, tracks)
     receipt = {
         "song_name": song["name"],
-        "song_sha256": _song_fingerprint(root, song, stems),
+        "song_sha256": song_sha256,
+        "heard_sha256": _song_fingerprint(root, _as_heard(song), stems),
+        "inputs": made_from,
         "partial": bool(track_errors),
         "raw_files": raw_files,
         "tag": tag,
@@ -2742,7 +4310,7 @@ def render_song(
             for bid, buf in returns_out.items()
         },
         "master_peak_dbfs": peak_dbfs(master),
-        "master_true_peak_dbtp": round(true_peak_dbtp(master), 2),
+        "master_true_peak_dbtp": protection["peak"],
         "master_rms_dbfs": rms_dbfs(master),
         "master": master_info,
         "reference": reference_info,
@@ -2750,20 +4318,37 @@ def render_song(
         "null_residual_max_abs": null_residual,
         "truncated": truncated,
         "truncation_accepted": allow_truncation or not warnings,
-        "warnings": warnings + [
+        "warnings": warnings + loop_notes + changed_note + tempo_notes + (whole["warnings"] if whole else []) + [
             f"Track '{tid}': {message}"
             for tid, name in raw_files.items()
             for message in _cached_notes((cache_dir / name).with_suffix(".warnings")) or []
-        ],
+        ] + (["PawMusic was updated while this render ran. Render again."] if running_code.changed() else []),
         "end_pad_256_max_abs": end_256_peak,
         "loop_seam": seam_info,
         "master_wav": str(master_wav),
         "master_flac": str(master_flac) if encode_flac else None,
     }
+    if changed:
+        receipt["changed_during_render"] = changed
+    if raw_returns:
+        receipt["raw_returns"] = raw_returns
+    if native_info is not None:
+        receipt["native"] = native_info
     if host_mode == "process":
         receipt["vst_host"] = {"mode": host_mode, "source": host_source, "timeout_s": host_timeout}
         receipt["track_errors"] = track_errors
-    _publish_render(out_dir, stems, returns_out, master, receipt)
+    flac = None
+    if encode_flac:
+        start = render_start_frame + (trim_range[0] if trim_range is not None else 0)
+        flac = _flac_samples(master, master_fx_spec, start, warnings)
+    try:
+        options = {key: value for key, value in
+                   (("start_bar", start_bar_v), ("end_bar", end_bar_v), ("preroll_s", preroll_v)) if value}
+        receipt["recipe"] = storage.capture(root, song, options)
+    except (OSError, RuntimeError, ValueError) as exc:
+        receipt["recipe"] = {"why": f"the song state could not be kept: {exc}"}
+    _publish_render(out_dir, stems, returns_out, master, receipt, **({} if flac is None else {"flac": flac}))
+    storage.seen(root, tag)
     return receipt
 
 
@@ -3124,9 +4709,11 @@ def load_master_candidates(song_dir: Path, tag: str = "studio") -> dict[str, Any
     data = json.loads(path.read_text(encoding="utf-8"))
     for candidate in data["candidates"]:
         directory = path.parent.parent / _render_name(candidate["tag"])
+        master = directory / "master.wav"
         if ((directory / ".publishing").exists()
                 or project.file_sha256(directory / "render_receipt.json") != candidate.get("receipt_sha256")
-                or project.file_sha256(directory / "master.wav") != candidate.get("master_sha256")):
+                or (project.file_sha256(master) if master.is_file()
+                    else (storage.entry(directory, "master.wav") or {}).get("sha256")) != candidate.get("master_sha256")):
             raise FileNotFoundError(f"Master candidates for '{tag}' are stale. Rank them again.")
     return data
 
@@ -3350,6 +4937,7 @@ def export_mmp(song_dir: Path, out_mmp: Path, tag: str = "latest") -> Path:
     out_mmp = Path(out_mmp)
     out_mmp.parent.mkdir(parents=True, exist_ok=True)
     rack.session(files, out_mmp, seconds, int(round(song["bpm"])))
+    storage.hold(root, tag, "an exported LMMS project reads its files")
     return out_mmp
 
 
@@ -3416,10 +5004,11 @@ def main(argv: list[str] | None = None) -> int:
             allow_truncation=args.allow_truncation,
         )
         print(json.dumps(receipt, indent=2))
-    elif args.cmd == "export-dawproject":
-        print(export_dawproject(args.song_dir, args.output, tag=args.tag))
-    elif args.cmd == "export-mmp":
-        print(export_mmp(args.song_dir, args.output, tag=args.tag))
+    elif args.cmd in ("export-dawproject", "export-mmp"):
+        write = export_dawproject if args.cmd == "export-dawproject" else export_mmp
+        print(write(args.song_dir, args.output, tag=args.tag))
+        for message in export_warnings(args.song_dir):
+            print(message, file=sys.stderr)
     return 0
 
 

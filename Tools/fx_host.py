@@ -15,6 +15,8 @@ import soundfile as sf
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import perform
+import plugin_host
+import vst_host
 
 
 def main(argv):
@@ -25,13 +27,19 @@ def main(argv):
     x, rate = sf.read(argv[2], always_2d=True, dtype="float32")
     if rate != perform.S:
         raise ValueError(f"expected {perform.S} Hz, got {rate}")
-    if request.get("daw") is not None:
-        import daw
+    with vst_host.collect_notes() as notes:
+        if request.get("daw") is not None:
+            import daw
 
-        stages = daw._resolve_fx_stages(request["stages"], in_host=True)
-        y = daw._apply_fx_stages_automated(x, stages, **request["daw"])
-    else:
-        y = perform.chain_in_process(request, x)
+            daw_args = dict(request["daw"])
+            clock = daw_args.pop("clock", None)
+            clock = plugin_host.Clock(**clock) if clock else None
+            stages = daw._resolve_fx_stages(request["stages"], in_host=True, clock=clock)
+            y = daw._apply_fx_stages_automated(x, stages, **daw_args)
+        else:
+            y = perform.chain_in_process(request, x)
+    if notes and request.get("notes"):
+        Path(request["notes"]).write_text(json.dumps(notes), encoding="utf-8")
     sf.write(argv[3], y, perform.S, subtype="FLOAT")
     return 0
 

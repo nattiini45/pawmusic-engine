@@ -6,7 +6,7 @@ import numpy as np
 import rack
 import soundfile as sf
 from layout import plugin
-from pedalboard import load_plugin
+from plugin_host import load_plugin
 from scipy import ndimage, signal
 
 S = 48000
@@ -486,15 +486,18 @@ def probe(work):
         wet = parts["Return"]
         z = sum(parts.values())
         print(stack, effect, db(dry), db(wet), abs(z).max())
-        assert (
+        if not (
             all(np.isfinite(v).all() and db(v) > -80 for v in parts.values())
             and np.max(abs(wet[-n(0.2) :])) < 0.001
-        )
-        assert np.max(abs((z - wet) - (dry + parts["Room"]))) < 1e-6
+        ):
+            raise RuntimeError(f"The guitar stack {stack} printed a silent, broken or ringing layer.")
+        if np.max(abs((z - wet) - (dry + parts["Room"]))) >= 1e-6:
+            raise RuntimeError(f"The guitar layers of {stack} do not add up to the mix.")
         cfg = folder / "session.mmp"
         rack.session({k: folder / (k + ".wav") for k in parts}, cfg, len(z) / S)
         q = rack.bounce(cfg, folder / "bounce.wav")[: len(z)]
-        assert abs(q - z).max() < 5e-5
+        if abs(q - z).max() >= 5e-5:
+            raise RuntimeError(f"The LMMS export of {stack} differs from the direct render.")
         print("reload residual", abs(q - z).max())
 
 
