@@ -14,6 +14,7 @@ import numpy as np
 import soundfile as sf
 
 import project
+import recordings
 import resampling
 import versions
 from spleeter_local import PARTS, RATE
@@ -105,17 +106,16 @@ def recover(source: Path, destination: Path, bpm: float = 120) -> dict:
         song = project.init_song(stage, name=dest.name, bpm=bpm, bars=bars)
         song["master"].update(ceiling_db=None, true_peak_ceiling_dbtp=None, tail_pad_s=0)
         project.save_song(stage, song)
-        original.rename(stage / "takes/original.wav")
-        project.add_track(stage, "original", "stem", "takes/original.wav")
+        project.add_track(stage, "original", "stem", recordings.keep(stage, original, "original"))
         first = versions.save(stage, "Original mix")
         if not first.get("audio"):
             raise RuntimeError(first["warning"])
         with project.edit_transaction(stage, "Recover stems"):
             project.remove_track(stage, "original")
             for part in PARTS:
-                name = f"stems/{part}.wav"
-                _import_part(work / (part + ".wav"), stage / name, expected, length)
-                project.add_track(stage, part, "stem", name, provenance={
+                with recordings.new(stage, part) as made:
+                    _import_part(work / (part + ".wav"), made.path, expected, length)
+                project.add_track(stage, part, "stem", made.rel, provenance={
                     "origin": "separation", "model": "spleeter:5stems-16kHz",
                     "source_commit": first["commit"], "license": "MIT"})
             song = project.load_song(stage)

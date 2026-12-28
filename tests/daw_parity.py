@@ -13,13 +13,13 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import pedalboard
 import soundfile as sf
 from scipy import signal
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Tools"))
 
+import classic_fx
 import compare
 import daw
 import midi_ops
@@ -160,8 +160,8 @@ with tempfile.TemporaryDirectory() as tmp:
     rng = np.random.default_rng(7)
     probe = (rng.standard_normal((2, 2 * S)).astype(np.float32) * 0.1).T.copy()
     for name, factory, param, value in (
-        ("Reverb", lambda: pedalboard.Reverb(room_size=0.85, wet_level=0.5, dry_level=0.5), "wet_level", 0.5),
-        ("Delay", lambda: pedalboard.Delay(delay_seconds=0.3, feedback=0.55, mix=0.5), "mix", 0.5),
+        ("Reverb", lambda: classic_fx.Reverb(room_size=0.85, wet_level=0.5, dry_level=0.5), "wet_level", 0.5),
+        ("Delay", lambda: classic_fx.Delay(delay_seconds=0.3, feedback=0.55, mix=0.5), "mix", 0.5),
     ):
         plain = daw._apply_fx_stages(probe, [factory()])
         const_auto = daw._apply_fx_stages_automated(
@@ -173,8 +173,8 @@ with tempfile.TemporaryDirectory() as tmp:
             probe, [factory()], [{"stage": 0, "param": param, "points": [[0.0, value * 0.1], [4.0, value * 1.5]]}], bar_s, 0
         )
         assert float(np.max(np.abs(varied - const_auto))) > 1e-3, (name, "automation had no effect")
-    _expect_raises(ValueError, daw._apply_fx_stages_automated, probe, [pedalboard.Reverb()], [{"stage": 3, "param": "wet_level", "points": [[0, 0.5]]}], bar_s)
-    _expect_raises(ValueError, daw._apply_fx_stages_automated, probe, [pedalboard.Reverb()], [{"stage": 0, "param": "nope", "points": [[0, 0.5]]}], bar_s)
+    _expect_raises(ValueError, daw._apply_fx_stages_automated, probe, [classic_fx.Reverb()], [{"stage": 3, "param": "wet_level", "points": [[0, 0.5]]}], bar_s)
+    _expect_raises(ValueError, daw._apply_fx_stages_automated, probe, [classic_fx.Reverb()], [{"stage": 0, "param": "nope", "points": [[0, 0.5]]}], bar_s)
 
     # ------------------------------------------------------------------
     # 4. Master chain identity when empty, and gain when set

@@ -8,20 +8,26 @@ extern "C" const int16_t _binary_maple_bin_start[];
 namespace {
 using namespace paw;
 #include "maple.h"
-enum { LEVEL, SECTION, TONE, ATTACK, RELEASE, FORTE, WIDTH, PARAMS };
+enum { LEVEL, SECTION, TONE, ATTACK, RELEASE, FORTE, WIDTH, SOFT_FADE, PARAMS };
 struct Voice {
   Tap tap;
   Pole f[4];
   float rate = 1, gain = 0, env = 0, hz = 100, gl = 1, gr = 1;
   int note = -1, chan = 0;
+  bool lifted = false;
   bool live = false, gate = false;
 };
 }  // namespace
 START_NAMESPACE_DISTRHO
 class Maple final : public Plugin {
-  float par[PARAMS] = {.7f, 0.f, 1.f, .25f, .35f, .75f, 0.f};
+  float par[PARAMS] = {.7f, 0.f, 1.f, .25f, .35f, .75f, 0.f, 0.f};
   Voice v[14];
+  // A voice taken for a new note fades out here instead of stopping at once: over 3 ms, or 20 ms for a
+  // soft fade.
+  struct Dying { Voice q; float level = 0; } dying[14];
+  int dyingAt = 0;
   float express = 1, expNow = 1, bend = 0, bendNow = 0;
+  bool pedal[16] = {};
 
   void on(int chan, int n, int vel) {
     int group = int(std::lround(par[SECTION])) - 1;
@@ -41,6 +47,7 @@ class Maple final : public Plugin {
       for (Voice& q : v)
         if ((!q.gate && nv->gate) || (q.gate == nv->gate && q.env < nv->env)) nv = &q;
     }
+    if (nv->live) { dying[dyingAt] = {*nv, 1.f}; dyingAt = (dyingAt + 1) % 14; }
     *nv = Voice{};
     nv->tap.open(_binary_maple_bin_start, *z);
     nv->rate = semis(n - z->key - z->cents * .01f);
@@ -59,11 +66,19 @@ class Maple final : public Plugin {
     if (m.kind == 0x90) on(m.chan, m.a, m.b & 127);
     else if (m.kind == 0x80) {
       for (Voice& q : v)
-        if (q.live && q.gate && q.note == m.a && q.chan == m.chan) q.gate = false;
+        if (q.live && q.gate && q.note == m.a && q.chan == m.chan) {
+          if (pedal[m.chan]) q.lifted = true;
+          else q.gate = false;
+        }
     } else if (m.kind == 0xE0) bend = 2 * wheel(m);
     else if (m.kind == 0xB0) {
       if (m.a == 11) express = (m.b & 127) / 127.f;
-      else if (m.a == 120 || m.a == 123)
+      else if (m.a == 64) {
+        pedal[m.chan] = m.b >= 64;
+        if (!pedal[m.chan])
+          for (Voice& q : v)
+            if (q.lifted && q.chan == m.chan) q.gate = false;
+      } else if (m.a == 120 || m.a == 123)
         for (Voice& q : v) q.gate = false;
     }
   }
@@ -75,23 +90,27 @@ class Maple final : public Plugin {
   const char* getLicense() const override { return "Local use; VSCO 2 CE string samples CC0; DPF ISC"; }
   uint32_t getVersion() const override { return d_version(1, 0, 0); }
   void initParameter(uint32_t i, Parameter& p) override {
-    static const char* names[] = {"Level", "Section", "Tone", "Attack", "Release", "Forte", "Width"};
-    static const char* syms[] = {"level", "section", "tone", "attack", "release", "forte", "width"};
+    static const char* names[] = {"Level", "Section", "Tone", "Attack", "Release", "Forte", "Width", "Fade"};
+    static const char* syms[] = {"level", "section", "tone", "attack", "release", "forte", "width", "fade"};
     p.name = names[i];
     p.symbol = syms[i];
     p.hints = kParameterIsAutomatable;
     p.ranges.min = 0;
     p.ranges.max = 1;
     if (i == SECTION) { p.ranges.max = 4; p.hints |= kParameterIsInteger; }
+    if (i == SOFT_FADE) p.hints |= kParameterIsInteger;
     p.ranges.def = par[i];
   }
   float getParameterValue(uint32_t i) const override { return par[i]; }
   void setParameterValue(uint32_t i, float a) override {
     if (i == SECTION) par[i] = std::clamp(std::round(a), 0.f, 4.f);
+    else if (i == SOFT_FADE) par[i] = a >= .5f ? 1.f : 0.f;
     else if (i < PARAMS) par[i] = std::clamp(a, 0.f, 1.f);
   }
   void activate() override {
     for (Voice& q : v) q = Voice{};
+    for (Dying& d : dying) d = Dying{};
+    for (bool& p : pedal) p = false;
     express = expNow = 1;
     bend = bendNow = 0;
   }
@@ -119,6 +138,19 @@ class Maple final : public Plugin {
         y *= q.gain * q.env;
         l += y * q.gl;
         r += y * q.gr;
+      }
+      const float fadeTime = par[SOFT_FADE] > 0 ? .02f : .003f;
+      for (Dying& d : dying) {
+        if (d.level <= 0) continue;
+        Voice& q = d.q;
+        float y = q.tap.read(speed * q.rate);
+        const float k = pole(std::min(18000.f, q.hz * span * colour), sr);
+        for (Pole& f : q.f) y = f.run(y, k);
+        y *= q.gain * q.env * ease(d.level);
+        l += y * q.gl;
+        r += y * q.gr;
+        d.level -= dt / fadeTime;
+        if (!q.tap.live()) d.level = 0;
       }
       const float g = 2.2f * par[LEVEL] * std::pow(expNow, 1.6f);
       out[0][i] = l * g;

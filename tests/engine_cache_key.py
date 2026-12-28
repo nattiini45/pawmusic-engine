@@ -73,7 +73,7 @@ class CacheKeyTests(SongCase):
     def test_key_changes_with_pedalboard_version(self):
         before = self.key()
         self.assertEqual(before, self.key())
-        with patch.object(daw.pedalboard, "__version__", "999.0.0"):
+        with patch.object(daw.classic_fx, "source_hash", lambda: "another build"):
             self.assertNotEqual(before, self.key())
 
     def test_key_changes_with_the_numeric_libraries(self):
@@ -92,10 +92,10 @@ class CacheKeyTests(SongCase):
     def test_upgrade_invalidates_rendered_stems(self):
         self.assertEqual(self.render()["cached_tracks"], [])
         self.assertEqual(self.render()["cached_tracks"], ["p"])
-        with patch.object(daw.pedalboard, "__version__", "999.0.0"):
+        with patch.object(daw.classic_fx, "source_hash", lambda: "another build"):
             self.assertEqual(self.render()["cached_tracks"], [])
 
-    def test_pedalboard_hosted_engines_track_the_pedalboard_version(self):
+    def test_hosted_engines_track_the_plugin_host(self):
         fake = self.root / "fake.vst3"
         fake.write_bytes(b"fixture")
         engines = (
@@ -108,7 +108,7 @@ class CacheKeyTests(SongCase):
                 track = dict(id="v", kind="midi", source="b.mid", engine=engine)
                 args = (self.root, track, 120.0, daw.S * 4, 0, daw.S * 4)
                 before = daw._track_cache_key(*args, bar_s=2.0, dependencies={})
-                with patch.object(daw.pedalboard, "__version__", "999.0.0"):
+                with patch.object(daw.plugin_host, "source_hash", lambda: "another host"):
                     self.assertNotEqual(before, daw._track_cache_key(*args, bar_s=2.0, dependencies={}))
 
     def test_engines_without_a_pedalboard_plug_in_do_not_churn(self):
@@ -121,7 +121,7 @@ class CacheKeyTests(SongCase):
             with self.subTest(track=track["kind"]):
                 args = (self.root, track, 120.0, daw.S * 4, 0, daw.S * 4)
                 before = daw._track_cache_key(*args, bar_s=2.0, dependencies={})
-                with patch.object(daw.pedalboard, "__version__", "999.0.0"):
+                with patch.object(daw.classic_fx, "source_hash", lambda: "another build"):
                     self.assertEqual(before, daw._track_cache_key(*args, bar_s=2.0, dependencies={}))
 
     def test_stem_cached_by_an_older_engine_is_not_reused(self):

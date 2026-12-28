@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from uuid import uuid4
 
 import daw
 import project
+import recordings
 from layout import ROOT
 
 DEFAULT_LOCAL_STATE = ROOT / "work/worker_state.json"
@@ -118,11 +120,51 @@ def discover_worker(
     raise RuntimeError(msg)
 
 
+POLL_S = 1.0
+# A dropped answer is asked for again, with pauses that double from a second to half a minute. Eight in a
+# row are about a minute and a half without an answer.
+MAX_DROPPED = 8
+
+
+class WorkerAway(RuntimeError):
+    """A gateway or tunnel answered for the worker: worth asking again."""
+
+
+_DROPPED = (OSError, http.client.HTTPException, json.JSONDecodeError, WorkerAway)
+
+
+def _pending(root: Path, *what: Any) -> Path:
+    """Where a song notes a job it has asked a worker for and not yet installed."""
+    key = hashlib.sha256(json.dumps(what, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+    return root / ".paw_cache" / "remote" / (key + ".json")
+
+
+def _read_pending(path: Path | None, worker: str) -> dict[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("worker") != worker:
+        return {}
+    # These go into a request's address, and a song folder can come from someone else.
+    return {key: value for key, value in data.items()
+            if key in ("job_id", "request_id") and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value)}
+
+
+def _note_pending(path: Path | None, data: dict[str, str]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    project._write_bytes(path, json.dumps(data).encode("utf-8"))
+
+
 class RemoteClient:
     def __init__(self, base_url: str, token: str, timeout: float = 60.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self.pause_s = 1.0
+        self.reconnect = None  # set for a worker behind a tunnel this client can open again
         host = (urllib.parse.urlparse(self.base_url).hostname or "").lower()
         if host in ("127.0.0.1", "localhost", "::1"):
             self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -152,6 +194,8 @@ class RemoteClient:
                 msg = raw
             if exc.code in (401, 403):
                 raise PermissionError(f"HTTP {exc.code}: {msg}") from exc
+            if exc.code in (502, 503, 504):
+                raise WorkerAway(f"HTTP {exc.code}: {msg}") from exc
             raise RuntimeError(f"HTTP {exc.code}: {msg}") from exc
 
     def _json(self, method: str, route: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -159,6 +203,28 @@ class RemoteClient:
         hdrs = {"Content-Type": "application/json"} if payload is not None else {}
         raw, _ = self._request(method, route, body=body, headers=hdrs)
         return json.loads(raw.decode("utf-8"))
+
+    def _patient(self, ask, deadline: float):
+        """`ask` again after a dropped answer. Only for requests that start nothing."""
+        dropped = 0
+        while True:
+            try:
+                return ask()
+            except PermissionError:
+                raise
+            except _DROPPED as exc:
+                dropped += 1
+                if dropped >= MAX_DROPPED or time.monotonic() >= deadline:
+                    raise ConnectionError(
+                        f"The worker stopped answering ({exc}). Ask for the same thing again to fetch what it made; "
+                        "it is not generated a second time while the worker runs."
+                    ) from exc
+                time.sleep(min(2 ** (dropped - 1), 30) * self.pause_s)
+                if dropped >= 2 and self.reconnect:
+                    try:
+                        self.reconnect()
+                    except (OSError, RuntimeError, sp.SubprocessError):
+                        pass  # the next ask fails and is counted
 
     def health(self) -> dict[str, Any]:
         return self._json("GET", "/health")
@@ -190,34 +256,57 @@ class RemoteClient:
         upload_ids: list[str] | None = None,
         allow_conditional: bool = False,
         allow_noncommercial: bool = False,
-        poll_interval: float = 0.25,
+        poll_interval: float = POLL_S,
         timeout_s: float = 1800.0,
+        keep: Path | None = None,
     ) -> dict[str, Any]:
-        job = self._json(
-            "POST",
-            "/jobs",
-            {
-                "role": role,
-                "engine": engine,
-                "params": params,
-                "upload_ids": upload_ids or [],
-                "allow_conditional": allow_conditional,
-                "allow_noncommercial": allow_noncommercial,
-            },
-        )
-        job_id = job["job_id"]
+        """Run one job. With `keep`, its number is written there first, so asking again after a lost answer
+        fetches the same job instead of paying for another."""
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            cur = self._json("GET", f"/jobs/{job_id}")
-            if cur["status"] == "succeeded":
-                return cur
-            if cur["status"] == "failed":
-                raise RuntimeError(f"Remote job {job_id} failed: {cur.get('error')}")
+        worker = hashlib.sha256(self.token.encode("utf-8")).hexdigest()[:16]
+        noted = _read_pending(keep, worker)
+        job = None
+        if "job_id" in noted:
+            try:
+                job = self._patient(lambda: self._json("GET", f"/jobs/{noted['job_id']}"), deadline)
+            except RuntimeError as exc:
+                if not str(exc).startswith("HTTP 404"):
+                    raise
+            if job and job.get("status") == "failed":
+                job = None
+        if job is None:
+            # The same request number again only when its answer was lost: the worker then returns that job.
+            request_id = noted["request_id"] if "request_id" in noted and "job_id" not in noted else uuid4().hex
+            _note_pending(keep, {"worker": worker, "request_id": request_id})
+            job = self._json(
+                "POST",
+                "/jobs",
+                {
+                    "role": role,
+                    "engine": engine,
+                    "params": params,
+                    "upload_ids": upload_ids or [],
+                    "allow_conditional": allow_conditional,
+                    "allow_noncommercial": allow_noncommercial,
+                    "request_id": request_id,
+                },
+            )
+            _note_pending(keep, {"worker": worker, "request_id": request_id, "job_id": job["job_id"]})
+        job_id = job["job_id"]
+        while True:
+            if job.get("status") == "succeeded":
+                return job
+            if job.get("status") == "failed":
+                if keep:
+                    keep.unlink(missing_ok=True)
+                raise RuntimeError(f"Remote job {job_id} failed: {job.get('error')}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Remote job {job_id} timed out after {timeout_s}s")
             time.sleep(poll_interval)
-        raise TimeoutError(f"Remote job {job_id} timed out after {timeout_s}s")
+            job = self._patient(lambda: self._json("GET", f"/jobs/{job_id}"), deadline)
 
     def download_artifact(self, artifact_id: str, dest: Path) -> dict[str, Any]:
-        data, hdrs = self._request("GET", f"/artifacts/{artifact_id}")
+        data, hdrs = self._patient(lambda: self._request("GET", f"/artifacts/{artifact_id}"), time.monotonic() + 600.0)
         actual_sha = hashlib.sha256(data).hexdigest()
         expected_sha = hdrs.get("x-sha256")
         if expected_sha and actual_sha != expected_sha:
@@ -235,6 +324,7 @@ def _client_from_args(args: argparse.Namespace) -> RemoteClient:
     if url is not None or tok is not None:
         return RemoteClient(*discover_worker(url, tok), timeout=120.0)
     url, tok = discover_worker(state_file=args.state_file)
+    tunnel = None
     if not (os.getenv("PAWMUSIC_REMOTE_URL") and os.getenv("PAWMUSIC_REMOTE_TOKEN")):
         st_path = Path(args.state_file) if args.state_file else (
             Path(os.environ["PAWMUSIC_WORKER_STATE"]) if os.environ.get("PAWMUSIC_WORKER_STATE") else DEFAULT_LOCAL_STATE
@@ -243,17 +333,28 @@ def _client_from_args(args: argparse.Namespace) -> RemoteClient:
             st = json.loads(st_path.read_text(encoding="utf-8"))
             if st.get("status") == "running" and st.get("session"):
                 key_path = Path(st["ssh_key"]) if st.get("ssh_key") else _ensure_colab_ssh_key()
-                local_port = _pick_free_port()
-                _start_ssh_tunnel(
-                    st.get("colab_bin", "colab"),
-                    st["session"],
-                    key_path,
-                    local_port,
-                    remote_port=8765,
-                    log_path=st_path.parent / "ssh_tunnel.log",
-                )
-                url = f"http://127.0.0.1:{local_port}"
-    return RemoteClient(url, tok, timeout=120.0)
+                # The tunnel's ProxyCommand runs through a shell. The program is never taken from the file,
+                # and a key path the shell would read more into is not used.
+                if set(key_path.as_posix()) & set('"$`%\r\n'):
+                    raise ValueError("The saved worker state names an unusable SSH key path. Start the Colab worker again.")
+
+                def tunnel() -> str:
+                    local_port = _pick_free_port()
+                    _start_ssh_tunnel(
+                        "colab",
+                        st["session"],
+                        key_path,
+                        local_port,
+                        remote_port=8765,
+                        log_path=st_path.parent / "ssh_tunnel.log",
+                    )
+                    return f"http://127.0.0.1:{local_port}"
+
+                url = tunnel()
+    client = RemoteClient(url, tok, timeout=120.0)
+    if tunnel:
+        client.reconnect = lambda: setattr(client, "base_url", tunnel())
+    return client
 
 
 def _install_take(client, root, song, track_id, job, provenance, *, kind="stem", **options):
@@ -269,11 +370,14 @@ def _install_take(client, root, song, track_id, job, provenance, *, kind="stem",
         current = project.assert_unlocked(root, track_id)
         if current["tracks"].get(track_id) != song["tracks"].get(track_id):
             raise RuntimeError("The track changed during generation. No take was replaced.")
-        if destination.exists() or destination.is_symlink():
+        if kind == "stem":
+            destination = root / recordings.keep(root, staged, track_id)
+        elif destination.exists() or destination.is_symlink():
             destination = destination.with_name(f"{track_id}-{uuid4().hex[:12]}{ext}")
         with project.edit_transaction(root, "New take"):
-            with destination.open("xb") as target, staged.open("rb") as source:
-                shutil.copyfileobj(source, target)
+            if kind != "stem":
+                with destination.open("xb") as target, staged.open("rb") as source:
+                    shutil.copyfileobj(source, target)
             provenance["artifact_sha256"] = download["sha256"]
             track = project.add_track(root, track_id, kind, destination.relative_to(root).as_posix(),
                                       provenance=provenance, overwrite=True, **options)
@@ -305,22 +409,19 @@ def remote_lego(
     else:
         mix_path = Path(source_mix)
 
+    params = {
+        "track_name": instrument,
+        "prompt": prompt,
+        "repainting_start": float(start_s),
+        "repainting_end": float(end_s),
+        "bpm": float(bpm or song["bpm"]),
+        "key": song.get("key", ""),
+        "seed": int(seed),
+        "steps": int(steps),
+    }
+    keep = _pending(root, "lego", engine, track_id, params, project.file_sha256(mix_path))
     up = client.upload_file(mix_path)
-    job = client.run_job(
-        role="lego",
-        engine=engine,
-        params={
-            "track_name": instrument,
-            "prompt": prompt,
-            "repainting_start": float(start_s),
-            "repainting_end": float(end_s),
-            "bpm": float(bpm or song["bpm"]),
-            "key": song.get("key", ""),
-            "seed": int(seed),
-            "steps": int(steps),
-        },
-        upload_ids=[up["upload_id"]],
-    )
+    job = client.run_job(role="lego", engine=engine, params=params, upload_ids=[up["upload_id"]], keep=keep)
     prov = {
         "origin": "remote",
         "role": "lego",
@@ -332,7 +433,9 @@ def remote_lego(
         "seed": int(seed),
         "job_id": job["job_id"],
     }
-    return _install_take(client, root, song, track_id, job, prov, gain_db=gain_db, pan=pan)
+    out = _install_take(client, root, song, track_id, job, prov, gain_db=gain_db, pan=pan)
+    keep.unlink(missing_ok=True)
+    return out
 
 
 def remote_repaint(
@@ -353,25 +456,23 @@ def remote_repaint(
         raise ValueError(f"Track '{track_id}' is kind={track['kind']}; repaint requires an audio stem track")
     src_path = project.resolve_song_asset(root, track["source"])
     original = project.file_sha256(src_path)
-    if any(tid != track_id and project.resolve_song_asset(root, t["source"]) == src_path
-           for tid, t in song["tracks"].items()):
+    # Tracks and their clips: the master's reference may lie outside the song.
+    if any(row["track"] is not None and (row["track"] != track_id or row["clip"]) and project.resolve_song_asset(root, row["path"]) == src_path
+           for row in project.song_recordings(song)):
         raise ValueError("Repaint needs a separate audio file for this track")
 
+    params = {
+        "prompt": prompt,
+        "repainting_start": float(start_s),
+        "repainting_end": float(end_s),
+        "bpm": float(song["bpm"]),
+        "key": song.get("key", ""),
+        "seed": int(seed),
+        "steps": int(steps),
+    }
+    keep = _pending(root, "repaint", engine, track_id, params, original)
     up = client.upload_file(src_path)
-    job = client.run_job(
-        role="repaint",
-        engine=engine,
-        params={
-            "prompt": prompt,
-            "repainting_start": float(start_s),
-            "repainting_end": float(end_s),
-            "bpm": float(song["bpm"]),
-            "key": song.get("key", ""),
-            "seed": int(seed),
-            "steps": int(steps),
-        },
-        upload_ids=[up["upload_id"]],
-    )
+    job = client.run_job(role="repaint", engine=engine, params=params, upload_ids=[up["upload_id"]], keep=keep)
     art = job["artifacts"][0]
     prov = {
         "origin": "remote",
@@ -387,10 +488,15 @@ def remote_repaint(
     current = project.assert_unlocked(root, track_id)
     if current["tracks"][track_id] != track or project.file_sha256(src_path) != original:
         raise RuntimeError("The source changed during repaint. No audio was replaced.")
-    with project.edit_transaction(root, "Repaint", audio=[track["source"]]):
-        dl = client.download_artifact(art["artifact_id"], src_path)
+    with recordings.new(root, track_id) as made:
+        dl = client.download_artifact(art["artifact_id"], made.path)
+    dl["path"] = str(root / made.rel)
+    with project.edit_transaction(root, "Repaint"):
+        if project.load_song(root)["tracks"].get(track_id) != track:
+            raise RuntimeError("The source changed during repaint. No audio was replaced.")
         prov["artifact_sha256"] = dl["sha256"]
-        updated = project.update_track(root, track_id, provenance=prov)
+        updated = project.update_track(root, track_id, source=made.rel, provenance=prov)
+    keep.unlink(missing_ok=True)
     return {"track": updated, "job": job, "download": dl}
 
 
@@ -408,19 +514,22 @@ def remote_generate(
 ) -> dict[str, Any]:
     root = Path(song_dir).resolve()
     song = project.assert_unlocked(root, track_id)
+    params = {
+        "prompt": prompt,
+        "duration": float(duration),
+        "bpm": float(song["bpm"]),
+        "key": song.get("key", ""),
+        "seed": int(seed),
+        "steps": int(steps),
+    }
+    keep = _pending(root, "generate", engine, track_id, params)
     job = client.run_job(
         role="generate",
         engine=engine,
-        params={
-            "prompt": prompt,
-            "duration": float(duration),
-            "bpm": float(song["bpm"]),
-            "key": song.get("key", ""),
-            "seed": int(seed),
-            "steps": int(steps),
-        },
+        params=params,
         allow_conditional=allow_conditional,
         allow_noncommercial=allow_noncommercial,
+        keep=keep,
     )
     prov = {
         "origin": "remote",
@@ -432,7 +541,9 @@ def remote_generate(
         "seed": int(seed),
         "job_id": job["job_id"],
     }
-    return _install_take(client, root, song, track_id, job, prov)
+    out = _install_take(client, root, song, track_id, job, prov)
+    keep.unlink(missing_ok=True)
+    return out
 
 
 def remote_transcribe(
@@ -445,8 +556,9 @@ def remote_transcribe(
 ) -> dict[str, Any]:
     root = Path(song_dir).resolve()
     song = project.assert_unlocked(root, track_id)
+    keep = _pending(root, "transcribe", engine, track_id, synth, project.file_sha256(Path(input_audio)))
     up = client.upload_file(Path(input_audio))
-    job = client.run_job(role="transcribe", engine=engine, params={}, upload_ids=[up["upload_id"]])
+    job = client.run_job(role="transcribe", engine=engine, params={}, upload_ids=[up["upload_id"]], keep=keep)
     prov = {
         "origin": "remote",
         "role": "transcribe",
@@ -456,8 +568,10 @@ def remote_transcribe(
         "source_audio": str(input_audio),
         "job_id": job["job_id"],
     }
-    return _install_take(client, root, song, track_id, job, prov, kind="midi",
-                         engine={"type": "synth", "name": synth, "preset": None, "params": {}})
+    out = _install_take(client, root, song, track_id, job, prov, kind="midi",
+                        engine={"type": "synth", "name": synth, "preset": None, "params": {}})
+    keep.unlink(missing_ok=True)
+    return out
 
 
 def remote_midi_gen(
@@ -471,11 +585,9 @@ def remote_midi_gen(
 ) -> dict[str, Any]:
     root = Path(song_dir).resolve()
     song = project.assert_unlocked(root, track_id)
-    job = client.run_job(
-        role="midi_generate",
-        engine=engine,
-        params={"prompt": prompt, "bpm": float(song["bpm"]), "key": song.get("key", ""), "seed": int(seed)},
-    )
+    params = {"prompt": prompt, "bpm": float(song["bpm"]), "key": song.get("key", ""), "seed": int(seed)}
+    keep = _pending(root, "midi_generate", engine, track_id, params)
+    job = client.run_job(role="midi_generate", engine=engine, params=params, keep=keep)
     prov = {
         "origin": "remote",
         "role": "midi_generate",
@@ -486,8 +598,10 @@ def remote_midi_gen(
         "seed": int(seed),
         "job_id": job["job_id"],
     }
-    return _install_take(client, root, song, track_id, job, prov, kind="midi",
-                         engine={"type": "synth", "name": synth, "preset": None, "params": {}})
+    out = _install_take(client, root, song, track_id, job, prov, kind="midi",
+                        engine={"type": "synth", "name": synth, "preset": None, "params": {}})
+    keep.unlink(missing_ok=True)
+    return out
 
 
 GDRIVE_TIMEOUT_S = 120.0
@@ -867,7 +981,7 @@ def stop_colab_session(
     if args.session and state.get("session") not in (None, args.session):
         raise ValueError("Requested session does not match the state file")
     session = args.session or state.get("session")
-    colab_bin = state.get("colab_bin", args.colab_bin)
+    colab_bin = args.colab_bin
     result: dict[str, Any] = {}
     if not session or (managed and state.get("session") and state.get("status") == "running"):
         try:

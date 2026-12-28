@@ -1,8 +1,9 @@
 """Verification for the out-of-process VST3 host (Tools/vst_host.py, Tools/daw.py).
 
-No VST3 runtime is installed in this checkout: the tests use a stub pedalboard
-module on PYTHONPATH for the child process and the same stub injected into
-daw.pedalboard.load_plugin for in-process comparisons.
+No VST3 runtime is installed in this checkout: the tests use a stub plug-in host
+module that stands in for Tools/plugin_host.py in the child process (through a
+sitecustomize on PYTHONPATH) and the same stub injected into
+plugin_host.load_plugin for in-process comparisons.
 
 Covers: explicit mode resolution (in-process default/fallback vs process),
 audio identity and frame/tail alignment between hosted and in-process renders,
@@ -41,6 +42,7 @@ S = 48000
 BLOCK = 64
 
 STUB_SOURCE = '''
+import dataclasses
 import hashlib
 import os
 import struct
@@ -50,13 +52,22 @@ from pathlib import Path
 import numpy as np
 
 
+@dataclasses.dataclass
+class Clock:
+    tempo: float
+    numerator: int = 4
+    denominator: int = 4
+    loop: tuple = None
+
+
 def _class(path):
     return hashlib.md5(Path(path).stem.lower().encode()).hexdigest().upper()
 
 
 class _Plugin:
-    def __init__(self, path):
+    def __init__(self, path, clock=None):
         self.path = str(path)
+        self.clock = clock
         self.parameters = {"gain_db": 0.0, "tail_frames": 0.0, "mono": 0.0}
         self.gain_db = 0.0
         self.tail_frames = 0.0
@@ -77,7 +88,7 @@ class _Plugin:
         if self._comp == b"octave" and self.gain_db:
             raise RuntimeError("state must load before params")
 
-    def __call__(self, msgs, duration=0.0, sample_rate=48000, num_channels=2, buffer_size=64, reset=True):
+    def __call__(self, msgs, duration=0.0, sample_rate=48000, num_channels=2, buffer_size=64, reset=True, start=0):
         if os.environ.get("FAKE_PLUGIN_CHILD"):
             Path(self.path + ".called").write_text("1", encoding="utf-8")
         low = self.path.lower()
@@ -105,10 +116,14 @@ class _Plugin:
         return np.asarray(np.stack([left, right], axis=0), dtype=np.float32)
 
 
-def load_plugin(path):
+def load_plugin(path, plugin_name=None, clock=None):
     if "unloadable" in str(path).lower():
         raise RuntimeError("fake plug-in failed to load")
-    return _Plugin(path)
+    return _Plugin(path, clock)
+
+
+def source_hash():
+    return "stub"
 '''
 
 
@@ -130,14 +145,26 @@ def _environment(**updates):
                 os.environ[key] = value
 
 
+# Makes a child interpreter that has this folder on PYTHONPATH use the stub as plugin_host.
+STUB_SITE = '''
+import importlib.util
+import sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("plugin_host", Path(__file__).with_name("stub_host.py"))
+sys.modules["plugin_host"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sys.modules["plugin_host"])
+'''
+
+
 @contextmanager
 def _fake_in_process(fake_module):
-    saved = daw.pedalboard.load_plugin
-    daw.pedalboard.load_plugin = fake_module.load_plugin
+    saved = vst_host.plugin_host.load_plugin
+    vst_host.plugin_host.load_plugin = fake_module.load_plugin
     try:
         yield
     finally:
-        daw.pedalboard.load_plugin = saved
+        vst_host.plugin_host.load_plugin = saved
 
 
 def _hosted_env(stub_dir: Path):
@@ -152,7 +179,7 @@ def _hosted_env(stub_dir: Path):
 
 
 def _load_fake(stub_file: Path):
-    spec = importlib.util.spec_from_file_location("fake_pedalboard_for_daw", stub_file)
+    spec = importlib.util.spec_from_file_location("fake_plugin_host_for_daw", stub_file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -208,8 +235,9 @@ with tempfile.TemporaryDirectory() as tmp, _environment(PAWMUSIC_TRUSTED_PLUGIN_
     tmp_path = Path(tmp)
     stub_dir = tmp_path / "stub"
     stub_dir.mkdir()
-    stub_file = stub_dir / "pedalboard.py"
+    stub_file = stub_dir / "stub_host.py"
     stub_file.write_text(STUB_SOURCE, encoding="utf-8")
+    (stub_dir / "sitecustomize.py").write_text(STUB_SITE, encoding="utf-8")
     fake_module = _load_fake(stub_file)
 
     # ------------------------------------------------------------------
@@ -245,7 +273,7 @@ with tempfile.TemporaryDirectory() as tmp, _environment(PAWMUSIC_TRUSTED_PLUGIN_
     # 2. Hosted plug-in audio matches the in-process plug-in and frame/tail handling
     # ------------------------------------------------------------------
     fake_plugin = tmp_path / "fake.vst3"
-    fake_plugin.write_bytes(b"not a real vst3; stub pedalboard ignores contents")
+    fake_plugin.write_bytes(b"not a real vst3; the stub host ignores contents")
     host_song = _make_song(tmp_path, "HostSong", "Host Song", fake_plugin)
     bar_s = 4 * (60.0 / 120.0)
     timeline_frames = int(round((1 * bar_s + 0.5) * S))
@@ -383,12 +411,16 @@ with tempfile.TemporaryDirectory() as tmp, _environment(PAWMUSIC_TRUSTED_PLUGIN_
         "render_frames": timeline_frames,
         "engine_epoch": daw.ENGINE_CACHE_EPOCH,
         "engine_source": daw._engine_source_hash(),
-        "pedalboard_version": str(daw.pedalboard.__version__),
+        "plugin_host": daw.plugin_host.source_hash(),
     }
     old_key = hashlib.sha256(json.dumps(old_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    assert daw._track_cache_key(host_song, song_track, 120.0, timeline_frames, 0, timeline_frames) == old_key
-    assert daw._track_cache_key(host_song, song_track, 120.0, timeline_frames, 0, timeline_frames, vst_host_mode="in-process") == old_key
-    assert daw._track_cache_key(host_song, song_track, 120.0, timeline_frames, 0, timeline_frames, vst_host_mode="process") != old_key
+    # The formula is that of a track saved before plug-ins were told the song; one that is told it has a key of its own.
+    old_track = {key: value for key, value in song_track.items() if key != "plugin_print"}
+    assert daw._track_cache_key(host_song, old_track, 120.0, timeline_frames, 0, timeline_frames) == old_key
+    assert daw._track_cache_key(host_song, old_track, 120.0, timeline_frames, 0, timeline_frames, vst_host_mode="in-process") == old_key
+    assert daw._track_cache_key(host_song, old_track, 120.0, timeline_frames, 0, timeline_frames, vst_host_mode="process") != old_key
+    assert song_track["plugin_print"] == 2
+    assert daw._track_cache_key(host_song, song_track, 120.0, timeline_frames, 0, timeline_frames) != old_key
 
     # An invalid explicit mode is refused rather than silently falling back.
     try:
@@ -1000,7 +1032,7 @@ def _native_recall() -> None:
         print("SKIP native VST3 recall: set PAWMUSIC_TEST_DPF to a DPF checkout to run it")
         return
     import base64
-    import pedalboard
+    import plugin_host
     import plugin_paths
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1016,7 +1048,7 @@ def _native_recall() -> None:
         print("PASS native VST3 bundle effect")
 
         # The plug-in's own preset, with a different patch: the sound a user saved elsewhere.
-        probe = pedalboard.load_plugin(str(tone))
+        probe = plugin_host.load_plugin(str(tone))
         assert "patch" not in probe.parameters and "level" in probe.parameters
         class_id, chunks = plugin_paths.parse_vstpreset(probe.preset_data)
         default_patch = b"patch\x001 0 0 0 0 0 0 0\x00"
@@ -1185,7 +1217,7 @@ def _native_recall() -> None:
         #    restore the retired name until asked to drop it, so a playable track never becomes broken.
         renamed = _build_fixture(Path(dpf), base / "fx-r1", plugins, "pawm_statetone_upd", "pSt3", "PawStateToneUpd")
         update = make_song("Update", {"type": "vst3", "path": str(renamed), "params": {"level": 0.8}})
-        probe = pedalboard.load_plugin(str(renamed))
+        probe = plugin_host.load_plugin(str(renamed))
         upd_class, upd_chunks = plugin_paths.parse_vstpreset(probe.preset_data)
         del probe
         upd_chunks[b"Comp"] = upd_chunks[b"Comp"].replace(default_patch, b"patch\x000.3 0.9 0 0.5 0 0.3 0 0.2\x00")

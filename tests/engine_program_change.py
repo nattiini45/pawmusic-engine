@@ -84,7 +84,7 @@ class ProgramChangeTests(SongCase):
             seen["sfz"] = list(mido.MidiFile(mid_path).tracks[0])
             return np.zeros((round(mido.MidiFile(mid_path).length * daw.S), 2), dtype="float32")
 
-        with patch.object(daw.pedalboard, "load_plugin", load_plugin), patch.object(rack, "instrument", instrument):
+        with patch.object(daw.plugin_host, "load_plugin", load_plugin), patch.object(rack, "instrument", instrument):
             self.render(use_cache=False)
 
         self.assertIn("program_change", [m.type for m in seen["vst3"]])

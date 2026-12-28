@@ -13,6 +13,7 @@ from typing import Any
 import midi_ops
 import numpy as np
 import project
+import recordings
 import resampling
 import soundfile as sf
 import timing
@@ -63,16 +64,6 @@ def _square_sum(f: sf.SoundFile, lo: int, n: int) -> float:
     return np.add.reduce(np.square(x[lo - first * f.channels :][:n], dtype=np.float64))
 
 
-def _new_take(root: Path, safe_name: str) -> Path:
-    out = root / "takes" / f"{safe_name}.wav"
-    project.resolve_song_asset(root, f"takes/{safe_name}.wav")
-    if out.exists() or out.is_symlink():
-        raise FileExistsError(f"Take already exists: {out.name}. Choose a new name.")
-    midi_ops.guard_output(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    return out
-
-
 def import_audio(song_dir: Path, input_audio: Path, name: str, mono: bool = False) -> dict[str, Any]:
     root = Path(song_dir).resolve()
     project.load_song(root)
@@ -80,12 +71,12 @@ def import_audio(song_dir: Path, input_audio: Path, name: str, mono: bool = Fals
     if not src.is_file():
         raise FileNotFoundError(src)
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "take"
-    out = _new_take(root, safe_name)
-    try:
-        resampling.decode_48k(src, out, 1 if mono else 2)
-    except RuntimeError as exc:
-        raise RuntimeError(f"ffmpeg import failed: {exc}") from None
-    return _audio_stats(out)
+    with recordings.new(root, safe_name) as made:
+        try:
+            resampling.decode_48k(src, made.path, 1 if mono else 2)
+        except RuntimeError as exc:
+            raise RuntimeError(f"ffmpeg import failed: {exc}") from None
+    return _audio_stats(root / made.rel)
 
 
 def list_dshow_devices() -> list[str]:
@@ -111,37 +102,37 @@ def record_mic(song_dir: Path, name: str, seconds: float, device: str) -> dict[s
     if seconds <= 0:
         raise ValueError("seconds must be > 0")
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "mic_take"
-    out = _new_take(root, safe_name)
-    cp = run_child(
-        [
-            "ffmpeg",
-            "-n",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "dshow",
-            "-i",
-            f"audio={device}",
-            "-t",
-            f"{float(seconds):.3f}",
-            "-ar",
-            str(S),
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_f32le",
-            str(out),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if cp.returncode != 0:
-        raise RuntimeError(f"ffmpeg record failed: {cp.stderr}")
-    return _audio_stats(out)
+    with recordings.new(root, safe_name) as made:
+        cp = run_child(
+            [
+                "ffmpeg",
+                "-n",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "dshow",
+                "-i",
+                f"audio={device}",
+                "-t",
+                f"{float(seconds):.3f}",
+                "-ar",
+                str(S),
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_f32le",
+                str(made.path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if cp.returncode != 0:
+            raise RuntimeError(f"ffmpeg record failed: {cp.stderr}")
+    return _audio_stats(root / made.rel)
 
 
 def _yin_frame_hz(frame: np.ndarray, sr: int, min_hz: float, max_hz: float, thresh: float = 0.18) -> float | None:

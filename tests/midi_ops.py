@@ -800,7 +800,7 @@ class AtomicWrite(unittest.TestCase):
         with patch.object(Path, "open", pointed_elsewhere_late):
             with self.assertRaises(OSError):
                 midi.write_midi(doc([midi.Note(0, 1, 72, 90, 0, 0)]), link)
-        self.assertEqual(first.read_bytes(), b"")  # created, never filled, and not removed by name
+        self.assertFalse(first.exists())  # a new file appears whole or not at all
         self.assertFalse(second.exists())
 
     @unittest.skipIf(os.name == "nt", "Windows does not let another program replace an open file")
@@ -968,6 +968,8 @@ class ReplaceOpenTarget(unittest.TestCase):
         self.assertEqual([n.pitch for n in midi.read_midi(target).notes], [72])
 
     def test_rewrite_preserves_the_existing_file_mode(self):
+        if sys.platform == "win32":
+            self.skipTest("Windows has no 0600 file mode")
         target = self.root / "mode.mid"
         midi.write_midi(doc([midi.Note(0, 1, 60, 90, 0, 0)]), target)
         os.chmod(target, 0o600)
@@ -1231,7 +1233,7 @@ class ReplaceBlockerCases(unittest.TestCase):
         # Writing where the file is needs no right to delete it, as in the public engine.
         denies = [subprocess.run(["icacls", str(path), "/deny", f"{user}:({right})"],
                                  capture_output=True, text=True, errors="replace")
-                  for path, right in ((target, "D"), (self.root, "DC"))]
+                  for path, right in ((target, "DE"), (self.root, "DC"))]
         if any(d.returncode != 0 for d in denies):
             self.skipTest("icacls could not set a deny-DELETE ACL: " + denies[0].stdout + denies[0].stderr)
         for path in (target, self.root):

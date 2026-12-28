@@ -5,7 +5,8 @@ from pathlib import Path
 
 import mido
 import numpy as np
-from pedalboard import load_plugin
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Tools"))
+from plugin_host import load_plugin  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 import bankkit as bk

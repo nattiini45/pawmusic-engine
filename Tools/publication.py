@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import errno
 import os
 from pathlib import Path
+import time
 
 
 class PublishBusy(RuntimeError):
@@ -17,6 +18,7 @@ class Transaction:
 
 # What a file system without any locking answers. A lock someone else holds is not among these.
 NO_LOCKING = (errno.ENOLCK, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+BUSY_WAIT_S = 2.0
 
 
 @contextmanager
@@ -28,18 +30,26 @@ def publish(folder: Path, *, recover: bool = False):
         raise PublishBusy("Unexpected link in the render folder.")
     with guard.open("a+b") as owner:
         locked = True
-        try:
-            if os.name == "nt":
-                import msvcrt
-                owner.seek(0)
-                msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if os.name == "nt" or exc.errno not in NO_LOCKING:
-                raise PublishBusy("Another publisher is using this render tag.") from exc
-            locked = False
+        # Storage tidying holds the guard for a moment at a time.
+        deadline = time.monotonic() + BUSY_WAIT_S
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    owner.seek(0)
+                    msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if os.name != "nt" and exc.errno in NO_LOCKING:
+                    locked = False
+                elif time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                else:
+                    raise PublishBusy("Another publisher is using this render tag.") from exc
+            break
 
         # With the lock held, no other locking publisher is still running. Only a complete
         # new render can repair a crashed file set. Do not trust its receipt. A marker

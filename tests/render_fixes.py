@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import tracemalloc
 import unittest
 from unittest.mock import patch
@@ -85,6 +86,77 @@ class RenderTests(unittest.TestCase):
             self.render()
         self.assertEqual(before, snapshot())
 
+    def test_stems_overlap_flac_but_the_receipt_waits_for_both(self):
+        started = threading.Event()
+        writing = threading.Event()
+        wav = daw._write_wav_atomic
+        def encode(source, path):
+            self.assertTrue(source.is_file())
+            started.set()
+            self.assertTrue(writing.wait(2))
+            path.write_bytes(b"finished")
+        def write(path, *args, **kw):
+            if path.parent.name == "stems":
+                writing.set()
+                self.assertTrue(started.wait(2), "FLAC did not start during the stem writes")
+            return wav(path, *args, **kw)
+        with patch.object(daw, "_render_workers", return_value=2, create=True), \
+             patch.object(daw, "_write_wav_atomic", side_effect=write), \
+             patch.object(daw, "_encode_flac_24", side_effect=encode):
+            r = self.render(encode_flac=True)
+        self.assertEqual(Path(r["master_flac"]).read_bytes(), b"finished")
+        self.assertTrue((Path(r["master_wav"]).parent / "stems/a.wav").is_file())
+
+    def test_loudness_is_reused_only_for_unchanged_samples(self):
+        self.song["master"].update(normalize=True, loudness_target_lufs=-14, true_peak_ceiling_dbtp=None)
+        reading = {"lufs": -14, "lra": 3, "true_peak": -1, "max_momentary": -11}
+        with patch.object(daw.compare, "loudness", return_value=reading) as meter:
+            receipt = self.render(measure_loudness=True, use_cache=False)
+            self.assertEqual(receipt["loudness"]["max_momentary"], -11)
+            self.assertEqual(meter.call_count, 1)
+            self.song["master"]["loudness_target_lufs"] = -18
+            meter.reset_mock()
+            self.render(measure_loudness=True, use_cache=False)
+            self.assertEqual(meter.call_count, 2)
+
+    def test_true_peak_workers_keep_the_samples_across_block_edges(self):
+        n = daw._TP_BLOCK
+        x = np.zeros((n * 3 + 9, 2), dtype=np.float32)
+        for i in range(4):
+            x[i * n:i * n + 4, i % 2] = [0.75, 0.9, -0.9, -0.75]
+            if i:
+                x[i * n - 4:i * n, 1 - i % 2] = [0.9, -0.95, 0.8, 0.97]
+        def peaks():
+            return daw._accurate_true_peaks(x, 0.8)
+        with patch.object(daw, "_render_workers", return_value=1, create=True):
+            truth = peaks()
+        ids = set()
+        resample = signal.resample_poly
+        def record(*args, **kwargs):
+            ids.add(threading.get_ident())
+            return resample(*args, **kwargs)
+        with patch.object(daw, "_render_workers", return_value=2, create=True), \
+             patch.object(signal, "resample_poly", side_effect=record):
+            actual = peaks()
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(actual.tobytes(), truth.tobytes())
+
+    def test_cached_peak_protection_depends_on_the_signal_and_both_ceilings(self):
+        self.song["master"].update(normalize=True, loudness_target_lufs=-6, true_peak_ceiling_dbtp=-2)
+        self.overs()
+        first = self.render()
+        original = Path(first["master_wav"]).read_bytes()
+        with patch.object(daw, "_accurate_true_peaks", wraps=daw._accurate_true_peaks) as peaks:
+            again = self.render()
+            self.assertEqual(again["master"], first["master"])
+            self.assertEqual(Path(again["master_wav"]).read_bytes(), original)
+            self.assertEqual(peaks.call_count, 0)
+            for changes in ({"true_peak_ceiling_dbtp": -3}, {"ceiling_db": -4}, {"gain_db": -1.047}):
+                self.song["master"].update(changes)
+                self.render()
+                self.assertGreater(peaks.call_count, 0)
+                peaks.reset_mock()
+
     def test_peaks(self):
         self.song["master"].update(ceiling_db=-12, reference=dict(path="a.wav", amount=1, match=["peak"]))
         self.assertLessEqual(self.render()["master_peak_dbfs"], -12)
@@ -164,10 +236,13 @@ class RenderTests(unittest.TestCase):
             x = .05 * np.sin(2 * np.pi * 220 * t)
             x[4800:14400] += 1.2 * np.sin(2 * np.pi * freq * t[:9600] + .3) * np.hanning(9600)
             sf.write(self.root / "a.wav", x, daw.S, subtype="FLOAT")
-            for kw in ({}, dict(start_bar=.02, end_bar=.5)):
+            for sound, kw in ((s, kw) for s in (project.SOUND_REVISION, 2) for kw in ({}, dict(start_bar=.02, end_bar=.5))):
+                self.song["sound"] = sound
                 r = self.render(encode_flac=True, **kw)
                 self.assertLessEqual(self.high_rate_true_peak(sf.read(r["master_flac"], always_2d=True)[0]), -1.0)
-                self.assertGreater(r["master"]["true_peak_check"]["reduced_frames"], 0)
+                # The older limiter needs the safety stage here; the core's holds the ceiling by itself.
+                if sound == 2:
+                    self.assertGreater(r["master"]["true_peak_check"]["reduced_frames"], 0)
 
     def ideal_true_peak(self, x, up=32):
         live = np.flatnonzero(np.abs(x).max(axis=1) > 0)
@@ -215,12 +290,71 @@ class RenderTests(unittest.TestCase):
             self.song["master"] = dict(gain_db=0.0, tail_pad_s=0, sidechain=None, fx=[], normalize=False, reference=None, **master)
             saved = dict(self.song["master"])
             r = self.render(encode_flac=True)
-            want = daw.pedalboard.Limiter(threshold_db=-1.0, release_ms=80.0).process(
+            want = daw.classic_fx.Limiter(threshold_db=-1.0, release_ms=80.0).process(
                 np.ascontiguousarray(self.stem(r).T), daw.S, reset=True).T
             want = want * np.nextafter(np.float32(10 ** (-1 / 20) / np.abs(want).max()), np.float32(0))
             np.testing.assert_array_equal(sf.read(r["master_wav"], dtype="float32")[0], want.astype(np.float32))
             self.assertEqual(r["master"]["limiter"]["mode"], "maximizer")
             self.assertEqual(project.load_song(self.root)["master"], saved)
+
+    def fixed_master(self, **extra):
+        return dict(self.new_master(), limiter="fixed_gain", **extra)
+
+    def test_turning_the_whole_song_down_is_one_gain_on_every_sample(self):
+        self.song["master"] = self.fixed_master()
+        self.overs()
+        r = self.render(encode_flac=True)
+        x = sf.read(r["master_wav"], dtype="float32")[0]
+        stem, gain_db = self.stem(r), r["master"]["limiter"]["gain_db"]
+        self.assertEqual(r["master"]["limiter"]["mode"], "fixed_gain")
+        self.assertLess(gain_db, -2.5)
+        np.testing.assert_allclose(x, stem * np.float32(10 ** (gain_db / 20)), rtol=0, atol=2e-7)
+        self.assertLessEqual(self.reference_true_peak(x), -1.0)
+        self.assertGreater(self.reference_true_peak(x), -1.05, "turned down no further than the highest peak needs")
+        # The planted fake: the limiter leaves the quiet part alone, so one gain does not describe it.
+        self.song["master"] = self.new_master()
+        limited = sf.read(self.render()["master_wav"], dtype="float32")[0]
+        self.assertGreater(np.abs(limited - stem * np.float32(10 ** (gain_db / 20))).max(), 0.01)
+
+    def test_turning_the_whole_song_down_is_one_gain_where_the_core_mixes(self):
+        self.overs()
+        self.song["master"] = dict(self.fixed_master(), mix="core", ceiling_db=None, true_peak_ceiling_dbtp=None)
+        plain = sf.read(self.render()["master_wav"], dtype="float32")[0]
+        self.song["master"] = dict(self.fixed_master(), mix="core")
+        r = self.render()
+        x = sf.read(r["master_wav"], dtype="float32")[0]
+        gain = np.float32(10 ** (r["master"]["limiter"]["gain_db"] / 20))
+        np.testing.assert_allclose(x, plain * gain, rtol=0, atol=2e-7)
+        self.assertLessEqual(self.reference_true_peak(x), -1.0)
+        self.assertLess(r["master"]["limiter"]["gain_db"], -2.5)
+
+    def test_turning_the_whole_song_down_keeps_every_peak_when_it_normalises(self):
+        self.overs(.8)
+        self.song["master"] = self.fixed_master(ceiling_db=None, normalize=True, loudness_target_lufs=-6.0, true_peak_ceiling_dbtp=-1.0)
+        r = self.render(measure_loudness=True)
+        x, stem = sf.read(r["master_wav"], dtype="float32")[0], self.stem(r)
+        a, b = x.ravel().astype(np.float64), stem.ravel().astype(np.float64)
+        gain = float(np.dot(a, b) / np.dot(b, b))
+        np.testing.assert_allclose(x, stem * np.float32(gain), rtol=0, atol=5e-7)
+        self.assertLessEqual(self.reference_true_peak(x), -1.0)
+
+    def test_turning_the_whole_song_down_leaves_a_quiet_song_alone(self):
+        self.song["master"] = self.fixed_master()
+        sf.write(self.root / "a.wav", .5 * np.sin(np.arange(daw.S) * 2 * np.pi * 1000 / daw.S), daw.S, subtype="FLOAT")
+        r = self.render(encode_flac=True)
+        np.testing.assert_array_equal(sf.read(r["master_wav"], dtype="float32")[0], self.stem(r))
+        self.assertEqual(r["master"]["limiter"]["gain_db"], 0.0)
+
+    def test_turning_the_whole_song_down_holds_the_loudness_target_ceiling(self):
+        noise = .3 * np.random.default_rng(1).standard_normal(daw.S * 3 // 2)
+        sf.write(self.root / "a.wav", noise, daw.S, subtype="FLOAT")
+        for ceiling in (None, -.3):
+            with self.subTest(ceiling=ceiling):
+                self.song["master"] = self.fixed_master(ceiling_db=ceiling, normalize=True,
+                                                        loudness_target_lufs=-8.0, true_peak_ceiling_dbtp=-3.0)
+                r = self.render(measure_loudness=True)
+                self.assertLessEqual(self.reference_true_peak(sf.read(r["master_wav"], dtype="float32")[0]), -3.0)
+                self.assertLessEqual(r["loudness"]["lufs"], -8.0 + .05)
 
     def test_ceiling_off_is_a_plain_sum(self):
         for limiter in (None, "true_peak", "maximizer"):
@@ -302,7 +436,7 @@ class RenderTests(unittest.TestCase):
 
     def test_buffered(self):
         with self.assertRaisesRegex(ValueError, "automation"):
-            daw._apply_fx_stages_automated(np.ones((5000, 2), "f"), [daw.pedalboard.MP3Compressor()],
+            daw._apply_fx_stages_automated(np.ones((5000, 2), "f"), [daw.classic_fx.MP3Compressor()],
                                            [dict(stage=0, param="vbr_quality", points=[[0, 3]])], 2)
 
     def test_send(self):
@@ -382,8 +516,10 @@ class RenderTests(unittest.TestCase):
         fake = self.root / "test.vst3"
         fake.write_bytes(b"fixture")
         self.midi(type="vst3", path=str(fake))
-        (self.root / "pedalboard.py").write_text(
-            "import numpy as np\ndef load_plugin(*a):\n return lambda *a, **k: np.full((2,96000),np.nan,dtype='f')\n",
+        (self.root / "sitecustomize.py").write_text(  # a plug-in host that prints NaN
+            "import sys, types, numpy as np\n"
+            "def load_plugin(*a):\n return lambda *a, **k: np.full((2,96000),np.nan,dtype='f')\n"
+            "sys.modules['plugin_host'] = types.SimpleNamespace(load_plugin=load_plugin, source_hash=lambda: 'stub')\n",
             encoding="utf-8")
         with patch.dict(os.environ, {"PYTHONPATH": str(self.root)}):
             r = self.render(vst_host_mode="process")

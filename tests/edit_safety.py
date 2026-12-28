@@ -3,9 +3,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import mido
+import numpy as np
+import soundfile as sf
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "Tools"), str(ROOT / "integrations/minimax-code/miniapp/node")]
@@ -95,11 +97,19 @@ class EditSafety(unittest.TestCase):
         take = self.root / "takes/first_take.wav"
         take.parent.mkdir(exist_ok=True)
         take.write_bytes(b"keep")
-        with patch.object(ingest, "run_child") as run:
-            for fn, args in [(ingest.import_audio, (take, "first take")), (ingest.record_mic, ("first take", 1, "mic"))]:
-                with self.assertRaises(FileExistsError):
-                    fn(self.root, *args)
-            run.assert_not_called()
+        source = self.root / "source.wav"
+        sf.write(source, np.full(480, 0.25, np.float32), 48000, subtype="FLOAT")
+
+        def microphone(command, **_kw):
+            sf.write(command[-1], np.full(480, 0.5, np.float32), 48000, subtype="FLOAT")
+            return Mock(returncode=0)
+
+        with patch.object(ingest, "run_child", side_effect=microphone):
+            made = [ingest.import_audio(self.root, source, "first take"),
+                    ingest.record_mic(self.root, "first take", 1, "mic")]
+        self.assertEqual(take.read_bytes(), b"keep")
+        self.assertEqual({Path(row["file"]).parent.name for row in made}, {"recordings"})
+        self.assertEqual(len({row["file"] for row in made}), 2)
 
     def test_fx(self):
         gain = dict(fx="Gain", gain_db=0)
@@ -127,6 +137,85 @@ class EditSafety(unittest.TestCase):
         lane = dict(stage=0, param="vbr_quality", points=[[0, 3]])
         with self.assertRaises(helper.BridgeError):
             helper.cmd_track_automation(dict(self.args, automation={"fx": [lane]}))
+
+    def test_other_buffering_effects_take_no_automation(self):
+        for name, param in (("GSMFullRateCompressor", "quality"), ("PitchShift", "semitones")):
+            with self.subTest(effect=name):
+                helper.cmd_track_fx(dict(self.args, fx=[dict(fx=name)]))
+                lane = dict(stage=0, param=param, points=[[0, 8000]])
+                with self.assertRaisesRegex(helper.BridgeError, f"{name} does not support parameter automation"):
+                    helper.cmd_track_automation(dict(self.args, automation={"fx": [lane]}))
+
+    def test_resample_takes_automation_as_before(self):
+        helper.cmd_track_fx(dict(self.args, fx=[dict(fx="Resample")]))
+        lane = dict(stage=0, param="target_sample_rate", points=[[0, 8000]])
+        helper.cmd_track_automation(dict(self.args, automation={"fx": [lane]}))
+        self.assertEqual(project.load_song(self.root)["tracks"]["a"]["automation"]["fx"],
+                         [dict(lane, points=[[0.0, 8000.0]])])
+
+    def test_fx_schema_says_which_settings_a_lane_can_move(self):
+        movable = {(entry["fx"], p["name"]) for entry in helper.cmd_fx_schema(dict(engine=str(ROOT)))["schema"]
+                   for p in entry["params"] if p["automatable"]}
+        effects = {fx for fx, _param in movable}
+        self.assertFalse(effects & {"MP3Compressor", "PitchShift", "GSMFullRateCompressor"})
+        self.assertIn(("BrickwallLimiter", "ceiling_db"), movable)
+        self.assertIn(("Resample", "target_sample_rate"), movable)
+        for fixed in (("BrickwallLimiter", "lookahead_ms"), ("BrickwallLimiter", "true_peak"),
+                      ("Resample", "quality"), ("LadderFilter", "mode")):
+            self.assertNotIn(fixed, movable)
+
+    def test_every_lane_studio_saves_renders(self):
+        import daw
+        import numpy as np
+
+        audio = (np.random.default_rng(2).standard_normal((24000, 2)) * 0.1).astype(np.float32)
+        refused = set()
+        for entry in helper.cmd_fx_schema(dict(engine=str(ROOT)))["schema"]:
+            for p in entry["params"]:
+                if not p["automatable"]:
+                    continue
+                helper.cmd_track_fx(dict(self.args, fx=[dict(fx=entry["fx"])]))
+                for points in ([[0, p["min"]], [0.2, p["max"]]], [[0, p["max"]], [0.2, p["min"]]]):
+                    lane = dict(stage=0, param=p["name"], points=points)
+                    try:
+                        helper.cmd_track_automation(dict(self.args, automation={"fx": [lane]}))
+                    except helper.BridgeError:
+                        refused.add((entry["fx"], p["name"]))
+                        continue
+                    with self.subTest(effect=entry["fx"], param=p["name"], points=points):
+                        track = project.load_song(self.root)["tracks"]["a"]
+                        out = daw._apply_fx(audio, track["fx"], track["automation"]["fx"], bar_s=2.0)
+                        self.assertEqual(out.shape, audio.shape)
+                        self.assertTrue(np.isfinite(out).all())
+        # The engine takes no release of 0 ms here, so the lane is turned down at the save.
+        self.assertEqual(refused, {("BrickwallLimiter", "release_ms")})
+
+    def test_a_lane_that_could_not_render_is_not_saved(self):
+        for fx, param, points, message in (
+                ("BrickwallLimiter", "lookahead_ms", [[0, 2], [1, 10]], "lookahead_ms cannot change"),
+                ("Reverb", "room_size", [[0, 0.5], [1, 1.5]], "Room Size value must be between"),
+                ("Gain", "gain", [[0, 0]], "Gain has no setting 'gain'"),
+                ("Resample", "quality", [[0, 1]], "quality cannot be changed")):
+            with self.subTest(effect=fx, param=param):
+                helper.cmd_track_fx(dict(self.args, fx=[dict(fx=fx)]))
+                lane = dict(stage=0, param=param, points=points)
+                with self.assertRaisesRegex(helper.BridgeError, message):
+                    helper.cmd_track_automation(dict(self.args, automation={"fx": [lane]}))
+
+    def test_a_held_lookahead_lane_is_still_saved(self):
+        helper.cmd_track_fx(dict(self.args, fx=[dict(fx="BrickwallLimiter")]))
+        lane = dict(stage=0, param="lookahead_ms", points=[[0, 2], [1, 2]])
+        helper.cmd_track_automation(dict(self.args, automation={"fx": [lane]}))
+        self.assertEqual(len(project.load_song(self.root)["tracks"]["a"]["automation"]["fx"]), 1)
+
+    def test_fx_schema_offers_only_the_mode_or_quality_a_song_can_name(self):
+        schema = {entry["fx"]: {p["name"]: p for p in entry["params"]}
+                  for entry in helper.cmd_fx_schema(dict(engine=str(ROOT)))["schema"]}
+        for name, param, value in (("Resample", "quality", "WindowedSinc32"),
+                                   ("GSMFullRateCompressor", "quality", "WindowedSinc8"),
+                                   ("LadderFilter", "mode", "LPF12")):
+            with self.subTest(effect=name):
+                self.assertEqual((schema[name][param]["default"], schema[name][param]["options"]), (value, [value]))
 
 
 if __name__ == "__main__":

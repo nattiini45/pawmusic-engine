@@ -12,6 +12,7 @@ import numpy as np
 from scipy import signal
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
+import classic_fx
 import daw
 import project
 import remote
@@ -40,6 +41,8 @@ def verify(root):
     assert len(list((root / "midi").glob("*.mid"))) == 2
 
     class Worker:
+        level = .5
+
         def upload_file(self, path):
             return {"upload_id": "stub"}
 
@@ -48,24 +51,30 @@ def verify(root):
                     "license": "stub", "commercial_ok": True, "job_id": "test"}
 
         def download_artifact(self, key, path):
-            sf.write(path, samples * .5, 48000, subtype="FLOAT")
+            sf.write(path, samples * self.level, 48000, subtype="FLOAT")
             return {"sha256": project.file_sha256(path)}
 
     old = source.read_bytes()
+    def played():
+        return root / project.load_song(root)["tracks"]["test"]["source"]
+
     remote.remote_repaint(Worker(), root, "test", 0, 1, "quieter")
-    new = source.read_bytes()
-    assert new != old
+    painted = played()
+    new = painted.read_bytes()
+    assert painted != source and new != old and source.read_bytes() == old
     project.undo(root)
-    assert source.read_bytes() == old
+    assert played() == source and source.read_bytes() == old
     project.redo(root)
-    assert source.read_bytes() == new
+    assert played() == painted and painted.read_bytes() == new
     assert project.verify_locks(root) == []
-    generated = remote.remote_generate(Worker(), root, "test", "new take", duration=1)
+    other = Worker()
+    other.level = .25  # other audio than the repaint's, so it is another file
+    generated = remote.remote_generate(other, root, "test", "new take", duration=1)
     take = root / generated["track"]["source"]
-    assert take != source and take.exists() and source.read_bytes() == new
+    assert take != painted and take.exists() and painted.read_bytes() == new
     project.undo(root)
-    assert project.load_song(root)["tracks"]["test"]["source"] == "stems/test.wav"
-    assert source.read_bytes() == new
+    assert played() == painted
+    assert painted.read_bytes() == new
     project.redo(root)
     assert root / project.load_song(root)["tracks"]["test"]["source"] == take
     project.undo(root)
@@ -106,7 +115,7 @@ def verify(root):
     assert settings.get("replay", False) is False, "replay stays off until chosen"
     assert sf.info(versions.audio_path(root, a["audio"])).frames == 96000
     legacy = project.load_song(root)
-    legacy["tracks"]["test"]["source"] = str(source)
+    legacy["tracks"]["test"]["source"] = str(painted)
     project.save_song(root, legacy)
     project.lock_track(root, "test")
     assert versions.save(root, "Legacy absolute")["audio"] == a["audio"]
@@ -671,6 +680,26 @@ def pane_dependencies(root):
     assert versions.prepare_pane(root, "current")["audio"] != first
 
 
+def pane_reuse(root):
+    """A second Compare pane request reuses the first; a change to our own effects does not."""
+    project.init_song(root, bars=1)
+    sf.write(root / "stems/tone.wav", 0.2 * np.sin(np.arange(96000) * 0.06), 48000, subtype="FLOAT")
+    project.add_track(root, "tone", "stem", "stems/tone.wav")
+    song = project.load_song(root)
+    song["tracks"]["tone"]["fx"] = [{"fx": "Gain", "gain_db": -3.0}]
+    project.save_song(root, song)
+    renders, mix, made_by = [], versions._mix, classic_fx.source_hash
+    versions._mix = lambda *args: renders.append(1) or mix(*args)
+    try:
+        first = versions.prepare_pane(root, "current")["audio"]
+        assert versions.prepare_pane(root, "current")["audio"] == first and len(renders) == 1, renders
+        classic_fx.source_hash = lambda: "other effects"
+        versions.prepare_pane(root, "current")
+        assert len(renders) == 2, renders
+    finally:
+        versions._mix, classic_fx.source_hash = mix, made_by
+
+
 def tempo_key(root):
     """A tempo copy is cached by both tempos: the same mix heard from another tempo is another copy."""
     project.init_song(root, bars=1)
@@ -713,7 +742,7 @@ def bare_restore(root):
     _notes(root / "midi/keys.mid", [60, 64, 67, 72])
     project.add_track(root, "keys", "midi", "midi/keys.mid")
     saved = project.snapshot(root, "Keys")
-    assert not (root / ".pawmusic").exists()
+    assert not any((root / ".pawmusic" / name).exists() for name in ("versions", "objects", "compare.json"))
     _notes(root / "midi/keys.mid", [48, 50, 52, 53])
     versions.restore_scope(root, saved, ["keys"])
     assert midi_ops.read_midi(root / "midi/keys.mid").notes[0].pitch == 60
@@ -1020,6 +1049,7 @@ if __name__ == "__main__":
         tempo_key(Path(tmp) / "tempo-key")
         snapshot_checkout(Path(tmp) / "snapshot-checkout")
         pane_dependencies(Path(tmp) / "pane-dependencies")
+        pane_reuse(Path(tmp) / "pane-reuse")
         restore_unjournaled_source(Path(tmp) / "restore-json")
         restore_name_case(Path(tmp) / "restore-case")
         restore_of_what_is_there(Path(tmp) / "restore-noop")

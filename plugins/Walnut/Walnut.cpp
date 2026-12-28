@@ -14,7 +14,7 @@ struct Voice {
   Pole f[4];
   float rate = 1, gain = 0, env = 0, comp = 0, hz = 60;
   int note = -1;
-  bool live = false, gate = false;
+  bool live = false, gate = false, lifted = false;
 };
 }  // namespace
 START_NAMESPACE_DISTRHO
@@ -23,6 +23,7 @@ class Walnut final : public Plugin {
   Voice v[8];
   float express = 1, expNow = 1, bend = 0, bendNow = 0;
   unsigned rolls[128] = {};
+  bool pedal = false;
 
   void on(int n, int vel) {
     const int layer = par[PICK] < .999f && vel >= int(par[PICK] * 127 + .5f) ? 1 : 0;
@@ -53,11 +54,19 @@ class Walnut final : public Plugin {
     if (m.kind == 0x90) on(m.a, m.b & 127);
     else if (m.kind == 0x80) {
       for (Voice& q : v)
-        if (q.live && q.gate && q.note == m.a) q.gate = false;
+        if (q.live && q.gate && q.note == m.a) {
+          if (pedal) q.lifted = true;
+          else q.gate = false;
+        }
     } else if (m.kind == 0xE0) bend = 2 * wheel(m);
     else if (m.kind == 0xB0) {
       if (m.a == 11) express = (m.b & 127) / 127.f;
-      else if (m.a == 120 || m.a == 123)
+      else if (m.a == 64) {
+        pedal = m.b >= 64;
+        if (!pedal)
+          for (Voice& q : v)
+            if (q.lifted) q.gate = false;
+      } else if (m.a == 120 || m.a == 123)
         for (Voice& q : v) q.gate = false;
     }
   }
@@ -83,6 +92,7 @@ class Walnut final : public Plugin {
   void activate() override {
     for (Voice& q : v) q = Voice{};
     for (auto& r : rolls) r = 0;
+    pedal = false;
     express = expNow = 1;
     bend = bendNow = 0;
   }

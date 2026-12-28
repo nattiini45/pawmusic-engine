@@ -31,21 +31,24 @@ elif args.cmd == "project":
     if args.project.exists():
         raise FileExistsError(args.project)
     paths = {f.stem: f for f in sorted(args.tracks.glob("*.wav"))}
-    assert len({sf.info(f).frames for f in paths.values()}) == 1 and all(
+    if len({sf.info(f).frames for f in paths.values()}) != 1 or not all(
         sf.info(f).samplerate == S and sf.info(f).channels == 2 for f in paths.values()
-    )
+    ):
+        raise ValueError(f"The tracks folder needs stereo {S} Hz WAV files of one length.")
     session(
         paths, args.project, max(sf.info(f).duration for f in paths.values()), args.bpm
     )
     print(args.project)
 elif args.cmd == "bounce":
-    assert args.output.suffix.lower() == ".wav"
+    if args.output.suffix.lower() != ".wav":
+        raise ValueError("The output must be a .wav file.")
     x = bounce(args.project.resolve(), args.output.resolve())
     print("seconds", len(x) / S, "sample peak", abs(x).max())
 elif args.cmd == "play":
     if args.output.exists():
         raise FileExistsError(args.output)
-    assert args.output.suffix.lower() == ".wav"
+    if args.output.suffix.lower() != ".wav":
+        raise ValueError("The output must be a .wav file.")
     print(instrument(args.sfz, args.midi, args.output).shape)
 else:
     import tempfile
@@ -62,7 +65,8 @@ else:
         for name in ["RoomReverb", "HallReverb"]:
             p = vst(name, dry_level=0, late_level=50)
             b = p(a.T.copy(), S).T
-            assert np.std(b) > 0.00001
+            if np.std(b) <= 0.00001:
+                raise RuntimeError(f"The reverb Dragonfly{name} made no sound.")
             print(name, np.std(b))
             z += b
             files[name] = temp / (name + ".wav")
@@ -71,4 +75,5 @@ else:
         q = bounce(temp / "test.mmp", temp / "test.wav")
         err = float(abs(z - q[: len(z)]).max())
         print("48k sampler + both effects + LMMS null error", err)
-        assert err < 5e-5
+        if err >= 5e-5:
+            raise RuntimeError(f"The LMMS export differs from the direct render by {err}.")
