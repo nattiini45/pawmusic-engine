@@ -15,12 +15,13 @@ import json
 import os
 from pathlib import Path
 
+import classic_fx
 import mido
 import numpy as np
-import pedalboard
+import safe_save
 import soundfile as sf
-from layout import ROOT, D, fx, plugin
-from pedalboard import load_plugin
+from layout import ROOT, D, fx, plugin, SetupNeeded, source_fingerprint
+from plugin_host import load_plugin
 from plugin_paths import trusted_file
 
 S = 48000
@@ -31,6 +32,7 @@ PRESETS = ROOT / "presets"
 def messages(path):
     """Absolute-time messages of a MIDI file and its length in seconds."""
     out, t = [], 0.0
+    safe_save.restore(Path(path))
     for msg in mido.MidiFile(str(path)):
         t += msg.time
         if not msg.is_meta:
@@ -49,16 +51,39 @@ def preset(kind, name):
     return json.loads(file.read_text(encoding="utf-8"))
 
 
-def where(name):
-    """The installed instrument, or the last probed build while it is still being voiced."""
-    if plugin(name).is_file():
-        return plugin(name)
+def _last_build(name):
+    """What `instruments.py build` last probed: the file, and the fingerprint of its sources."""
     last = json.loads((ROOT / "build" / (name + ".latest")).read_text(encoding="utf-8"))
-    return ROOT / "build" / last["folder"] / plugin(name).relative_to(D / name)
+    return ROOT / "build" / last["folder"] / plugin(name).relative_to(D / name), last.get("sources")
 
 
-def instrument(name, binary=None, **params):
-    p = load_plugin(str(binary or where(name)))
+def where(name, sound=None):
+    """The installed instrument as it plays at a sound revision (None: the newest), or the last probed
+    build while it is still being voiced.
+
+    A revision that plays a rebuild never gets another build in its place without a word: a build of the
+    current sources stands in and is named, and otherwise setup is needed.
+    """
+    wanted, first = plugin(name, sound), plugin(name)
+    if wanted.is_file():
+        return wanted
+    if sound is None or wanted == first:
+        return first if first.is_file() else _last_build(name)[0]
+    try:
+        built, sources = _last_build(name)
+    except FileNotFoundError:
+        built, sources = None, None
+    if built and built.is_file() and sources == source_fingerprint(name):
+        import vst_host
+
+        vst_host.warn(f"{name} plays your own build in {built.relative_to(ROOT).parts[1]} of build/, not the "
+                      "released one. Run setup.cmd to add that.")
+        return built
+    raise SetupNeeded(f"The rebuilt {name} that sound {sound} plays isn't installed. Run setup.cmd.")
+
+
+def instrument(name, binary=None, clock=None, **params):
+    p = load_plugin(str(binary or where(name)), **({"clock": clock} if clock else {}))
     if not p.is_instrument:
         raise ValueError(name)
     for k, v in params.items():
@@ -68,10 +93,20 @@ def instrument(name, binary=None, **params):
     return p
 
 
-def play(name, msgs, seconds, params=None, binary=None):
-    """msgs: mido messages with absolute seconds in .time. Returns (frames, 2) float32."""
-    p = instrument(name, binary, **(params or {}))
-    out = p(sorted(msgs, key=lambda m: m.time), duration=float(seconds), sample_rate=S, num_channels=2, buffer_size=BLOCK, reset=True)
+def play(name, msgs, seconds, params=None, binary=None, clock=None, defaults=None, optional=None):
+    """msgs: mido messages with absolute seconds in .time, from the start of the song. Returns (frames, 2)
+    float32. clock: what a plug-in that follows the song is told. defaults: knobs set when the plug-in has
+    them and params doesn't name them. optional: knobs the track asks for that an earlier build may lack."""
+    p = instrument(name, binary, clock=clock, **(params or {}))
+    for key, value in (defaults or {}).items():
+        if key in p.parameters and key not in (params or {}):
+            setattr(p, key, value)
+    if optional:
+        import vst_host
+
+        vst_host.set_optional(p, name, optional)
+    out = p(sorted(msgs, key=lambda m: m.time), duration=float(seconds), sample_rate=S, num_channels=2, buffer_size=BLOCK, reset=True,
+            **({"start": 0} if clock else {}))
     out = np.ascontiguousarray(out.T, dtype="f")
     if not np.isfinite(out).all():
         raise FloatingPointError(name)
@@ -84,14 +119,42 @@ def named_plugin_path(name):
     return next(f for f in (D / "Dragonfly").rglob(name + ".vst3") if f.is_file())
 
 
-def _vst(spec):
+def _effect(path, clock):
+    """A loaded effect plug-in, told the song when its channel prints the new way."""
+    import vst_host
+
+    p = load_plugin(str(path), **({"clock": clock} if clock else {}))
+    vst_host.note_buses(p)
+    return p
+
+
+def _set_knobs(p, spec, label):
+    """The stage's params, each found by the plug-in's fixed number for it when the song keeps one."""
+    ids = spec.get("param_ids") or {}
+    resolve = getattr(p, "resolve", None)
+    for name, value in spec.get("params", {}).items():
+        key = resolve(name, ids.get(name)) if callable(resolve) else (name if name in p.parameters else None)
+        if key is None:
+            raise KeyError("%s has no parameter %s" % (label, name))
+        if callable(resolve):
+            p.set_value(key, value)
+        else:
+            setattr(p, key, value)
+
+
+def _load_sound(p, spec):
+    """The stage's saved sound, restored before its named params as an instrument's is."""
+    if "state" in spec:
+        import vst_host
+
+        vst_host.apply_state(p, spec)
+
+
+def _vst(spec, clock=None):
     name = spec["vst"]
-    file = named_plugin_path(name)
-    p = load_plugin(str(file))
-    for k, v in spec.get("params", {}).items():
-        if k not in p.parameters:
-            raise KeyError("%s has no parameter %s" % (name, k))
-        setattr(p, k, v)
+    p = _effect(named_plugin_path(name), clock)
+    _load_sound(p, spec)
+    _set_knobs(p, spec, name)
     return p
 
 
@@ -105,16 +168,14 @@ def plugin_path(spec):
     return trusted_file(path, "vst3", bundle=True)
 
 
-def _vst_path(spec):
+def _vst_path(spec, clock=None):
     """An effect plug-in at an absolute path. It runs as the user: this is crash isolation, not a sandbox."""
     path = plugin_path(spec)
-    p = load_plugin(str(path))
+    p = _effect(path, clock)
     if getattr(p, "is_instrument", False):
         raise ValueError(f"{path.name} is an instrument, not an effect")
-    for k, v in spec.get("params", {}).items():
-        if k not in p.parameters:
-            raise KeyError(f"{path.name} has no parameter {k}")
-        setattr(p, k, v)
+    _load_sound(p, spec)
+    _set_knobs(p, spec, path.name)
     return p
 
 
@@ -140,16 +201,15 @@ def needs_host(spec):
     return hosted
 
 
-def stages(spec):
+def stages(spec, clock=None):
     out = []
     for st in _stages_of(spec):
         if "vst_path" in st:
-            out.append(_vst_path(st))
+            out.append(_vst_path(st, clock))
         elif "vst" in st:
-            out.append(_vst(st))
+            out.append(_vst(st, clock))
         else:
-            kind = getattr(pedalboard, st["fx"])
-            out.append(kind(**{k: v for k, v in st.items() if k != "fx"}))
+            out.append(classic_fx.stage(st["fx"], {k: v for k, v in st.items() if k != "fx"}))
     return out
 
 
@@ -196,9 +256,11 @@ def run_host(spec, x, timeout=600.0):
         source = Path(tmp) / "in.wav"
         target = Path(tmp) / "out.wav"
         log = Path(tmp) / "host.log"
+        said = Path(tmp) / "notes.json"
         request.write_text(
             json.dumps(
-                {"stages": spec["stages"], "daw": spec.get("daw"), "warm": spec.get("warm", 0.0), "name": spec.get("name", "chain")},
+                {"stages": spec["stages"], "daw": spec.get("daw"), "warm": spec.get("warm", 0.0), "name": spec.get("name", "chain"),
+                 "notes": str(said)},
                 default=_json_default,
             ),
             encoding="utf-8",
@@ -218,6 +280,9 @@ def run_host(spec, x, timeout=600.0):
         tail = log.read_bytes()[-400:].decode("utf-8", "replace").strip()
         if cp.returncode != 0 or not target.is_file():
             raise RuntimeError(f"effect host failed (exit {cp.returncode}): {tail}")
+        if said.is_file():
+            for message in json.loads(said.read_text(encoding="utf-8")):
+                vst_host.warn(message)
         try:
             out, rate = sf.read(str(target), always_2d=True, dtype="float32")
         except Exception as exc:
@@ -277,7 +342,8 @@ if __name__ == "__main__":
         if args.output.exists():
             raise FileExistsError(args.output)
         x, s = sf.read(str(args.input), always_2d=True, dtype="float32")
-        assert s == S and x.shape[1] == 2
+        if s != S or x.shape[1] != 2:
+            raise ValueError(f"The input must be a stereo {S} Hz audio file.")
         y = chain(args.name, x)
         sf.write(str(args.output), y, S, subtype="FLOAT")
         print(args.output, y.shape, "peak", float(abs(y).max()))

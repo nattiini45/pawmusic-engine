@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 from child_process import run_child
 
 from layout import ROOT, D, cfg, config
@@ -52,7 +53,13 @@ def midi(path, rows, seconds):
 def instrument(bank, path, wav):
     import ctypes as c
 
-    lib = c.CDLL(str(sfz.parent / "sfizz.dll"))
+    library = sfz.parent / "sfizz.dll"
+    name = Path(bank).name
+    try:
+        lib = c.CDLL(str(library))
+    except OSError as exc:
+        state = "could not be started; a file it needs may be missing" if library.is_file() else "is not installed in this Studio"
+        raise RuntimeError(f"The SFZ sampler (sfizz) {state}. Run setup.cmd again.") from exc
     vp = c.c_void_p
     it = c.c_int
     fp = c.POINTER(c.c_float)
@@ -64,7 +71,8 @@ def instrument(bank, path, wav):
         return func
 
     h = fn("create_synth", vp)()
-    assert h
+    if not h:
+        raise RuntimeError("The SFZ sampler (sfizz) could not be started.")
     try:
         B = 512
         fn("set_samples_per_block", None, vp, it)(h, B)
@@ -73,8 +81,9 @@ def instrument(bank, path, wav):
         fn("enable_freewheeling", None, vp)(h)
         fn("set_sample_quality", None, vp, it, it)(h, 1, 6)
         if not fn("load_file", c.c_bool, vp, c.c_char_p)(h, str(bank).encode("utf-8")):
-            raise ValueError(str(bank))
-        assert fn("get_num_regions", it, vp)(h) > 0
+            raise ValueError(f"The SFZ bank {name} could not be loaded. Check the file and its sample files.")
+        if fn("get_num_regions", it, vp)(h) <= 0:
+            raise ValueError(f"The SFZ bank {name} holds no playable region. Check its sample files.")
         on, off = [fn("send_note_" + n, None, vp, it, it, it) for n in ("on", "off")]
         cc = fn("send_cc", None, vp, it, it, it)
         wheel = fn("send_pitch_wheel", None, vp, it, it)
@@ -109,9 +118,11 @@ def instrument(bank, path, wav):
                 j += 1
             process(h, channels, 2, count)
             data[i : i + count] = buf[:, :count].T
-        assert j == len(ev) and np.isfinite(data).all() and abs(data).max() > 0.0001, (
-            bank
-        )
+        if j != len(ev):
+            raise RuntimeError(f"The SFZ bank {name} did not get all of its notes.")
+        if not np.isfinite(data).all() or abs(data).max() <= 0.0001:
+            raise ValueError(f"The SFZ bank {name} made no sound for these notes. "
+                             "They may lie outside its range, or its sample files are missing.")
         sf.write(wav, data, S, subtype="FLOAT")
         return data
     finally:
@@ -120,16 +131,19 @@ def instrument(bank, path, wav):
 
 import xml.etree.ElementTree as ET
 
-from pedalboard import load_plugin
+from plugin_host import load_plugin
 
 
 def vst(name, **kw):
     location = next(
-        x for x in (D / "Dragonfly").rglob("Dragonfly" + name + ".vst3") if x.is_file()
+        (x for x in (D / "Dragonfly").rglob("Dragonfly" + name + ".vst3") if x.is_file()), None
     )
+    if location is None:
+        raise RuntimeError(f"The reverb Dragonfly{name} is not installed in this Studio. Run setup.cmd again.")
     effect = load_plugin(str(location))
     for k, v in kw.items():
-        assert k in effect.parameters, (k, list(effect.parameters))
+        if k not in effect.parameters:
+            raise ValueError(f"The reverb Dragonfly{name} has no setting {k}.")
         setattr(effect, k, v)
     return effect
 
@@ -212,5 +226,6 @@ def bounce(path, wav):
     print("lmms", cp.returncode, out[-130:])
     cp.check_returncode()
     z, s = sf.read(wav, always_2d=True, dtype="float32")
-    assert s == S and abs(z).max() > 0.001
+    if s != S or abs(z).max() <= 0.001:
+        raise RuntimeError("LMMS exported silence or the wrong sample rate for this session.")
     return z

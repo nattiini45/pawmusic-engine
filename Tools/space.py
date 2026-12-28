@@ -1,6 +1,7 @@
 import numpy as np
+import plugin_host
 from layout import fx
-from pedalboard import load_plugin
+from plugin_host import load_plugin
 
 S = 48000
 
@@ -17,7 +18,6 @@ def db(x):
     return float(10 * np.log10(1e-14 + np.mean(x * x)))
 
 
-import pedalboard
 
 settings = dict(
     Halo=dict(mode="Libra", delay_ms=83.0, feedback=58.0, moddepth=27.0, modrate=0.31),
@@ -42,12 +42,13 @@ def openfx(name):
         k: str(getattr(p, k))
         for k in list(params) + ["delaysync", "lowcut", "highcut", "bypass"]
     }
-    assert (
+    if not (
         p.mode == settings[name]["mode"]
         and p.mix == 100
         and not p.bypass
         and p.delaysync == "Msec"
-    )
+    ):
+        raise RuntimeError(f"The echo effect did not take the settings of {name}.")
     return p, actual
 
 
@@ -57,8 +58,8 @@ def render(name, mono):
     p, preset = openfx(name)
     x = np.pad(mono, (n(1), 0)).astype("f")
     out = p(np.vstack([x, x]), S, buffer_size=512).T[n(1) :].copy()
-    assert np.isfinite(out).all()
-    assert p.mix == 100
+    if not np.isfinite(out).all() or p.mix != 100:
+        raise RuntimeError(f"The echo effect {name} returned unusable audio.")
     return out, preset
 
 
@@ -67,7 +68,8 @@ def response(name):
     x[0] = 1
     wet, actual = render(name, x)
     env = np.mean(wet.astype(float) ** 2, axis=1)
-    assert env.sum() > 0
+    if env.sum() <= 0:
+        raise RuntimeError(f"The echo effect {name} returned silence.")
     sch = np.cumsum(env[::-1])[::-1]
     sch /= sch[0]
     on = np.where(env > env.max() * 1e-6)[0][0] / S
@@ -90,10 +92,11 @@ def response(name):
         ),
     )
     print("wet width correlation", np.corrcoef(wet.T)[0, 1])
-    assert abs(wet[0]).max() < 1.0e-6
+    if abs(wet[0]).max() >= 1.0e-6:
+        raise RuntimeError(f"The echo effect {name} answers before its input.")
 
 
 if __name__ == "__main__":
-    print("host", pedalboard.__version__)
+    print("host", plugin_host.source_hash())
     for name in settings:
         response(name)
