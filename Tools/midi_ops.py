@@ -19,6 +19,7 @@ from typing import Any
 import mido
 import numpy as np
 import project
+import safe_save
 
 NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
@@ -106,8 +107,34 @@ def beats_per_bar(time_signature: tuple[int, int]) -> float:
     return float(num) * (4.0 / float(den))
 
 
+def tempo_warning(
+    doc: MidiDocument, time_signature: tuple[int, int] | None = None, bar_starts: list[float] | None = None
+) -> str | None:
+    """What to say about a file whose tempo changes: a song plays at one tempo."""
+    at_beat = dict(sorted(doc.tempo_map, key=lambda event: event[0]))  # the last one on a beat wins
+    bpm = round(mido.tempo2bpm(at_beat.pop(0.0, 500000)), 2)
+    changes: list[tuple[float, float, float]] = []
+    for beat, tempo in at_beat.items():
+        new = round(mido.tempo2bpm(tempo), 2)
+        if new != bpm:
+            changes.append((beat, bpm, new))
+            bpm = new
+    if not changes:
+        return None
+    beat, before, after = changes[0]
+    if bar_starts:
+        bar = max(1, bisect.bisect_right(bar_starts, beat + 1e-9))
+    else:
+        bar = int((beat + 1e-9) // beats_per_bar(time_signature or doc.time_signature)) + 1
+    more = f", the first of {len(changes)} changes" if len(changes) > 1 else ""
+    return (
+        f"Tempo changes in this MIDI file are not played: it goes from {before:g} to {after:g} bpm at bar {bar}{more}. "
+        "PawMusic plays a song at one tempo."
+    )
+
+
 def read_midi(path: Path) -> MidiDocument:
-    return _read_events(mido.MidiFile(str(path)))
+    return _read_events(_open_midi(path))
 
 
 def _read_events(mid: mido.MidiFile) -> MidiDocument:
@@ -422,42 +449,58 @@ def _save_midi(out_path: Path, mid: mido.MidiFile) -> None:
 def _save_file(out_path: Path, encode) -> None:
     """Write a MIDI or JSON file from the bytes encode() returns.
 
-    An existing file is written where it is, as the public engine does, so it keeps who may use it; an
-    interrupted write can cut it short. It is opened before encoding, without cutting it off, and
-    written through that handle, so another file put under the name meanwhile is left as it is. A name
-    with no file behind it is only ever created.
+    An existing file is written where it is, as the public engine does, so it keeps who may use it; a
+    save that is interrupted is undone when the file is next read (safe_save). It is opened before
+    encoding, without cutting it off, and written through that handle, so another file put under the
+    name meanwhile is left as it is. A name with no file behind it is only ever created.
     """
 
     def cannot_replace() -> PermissionError:
         return PermissionError(f"Cannot replace {out_path}: {_REPLACE_MESSAGE[_replace_blocker(out_path)]}")
 
+    safe_save.restore(out_path)
     try:
-        fd = os.open(out_path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        try:
+            kind = os.stat(out_path).st_mode
+        except OSError:
+            kind = 0  # the open says what is wrong
+        # A pipe or device takes the bytes as they come; there is nothing in it to keep.
+        access = os.O_WRONLY if kind and not stat.S_ISREG(kind) else os.O_RDWR
+        fd = os.open(out_path, access | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
         # Through a link that leads nowhere yet, the file it names is the one created.
         link = out_path.is_symlink()
         target = Path(os.path.realpath(out_path)) if link else out_path
-        data = encode()
-        if link and Path(os.path.realpath(out_path)) != target:
-            raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
-        with target.open("xb") as out:
-            if link and not os.path.samestat(os.stat(out_path), os.fstat(out.fileno())):
+
+        def still_named() -> None:
+            if link and Path(os.path.realpath(out_path)) != target:
                 raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
-            out.write(data)
+
+        data = encode()
+        still_named()
+        safe_save.create(target, data, still_named)
         return
     except (PermissionError, IsADirectoryError) as exc:
         raise cannot_replace() from exc
     try:
-        with os.fdopen(fd, "wb") as out:
-            data = encode()
-            opened = os.fstat(out.fileno())
-            if stat.S_ISREG(opened.st_mode):
-                if not os.path.samestat(os.stat(out_path), opened):
-                    raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
-                out.truncate()
-            out.write(data)
+        data = encode()
+        opened = os.fstat(fd)
+        if stat.S_ISREG(opened.st_mode):
+            if not os.path.samestat(os.stat(out_path), opened):
+                raise OSError(f"{out_path} was replaced while saving; nothing was written to it")
+            safe_save.rewrite(fd, out_path, data)
+        else:
+            with os.fdopen(fd, "wb", closefd=False) as out:
+                out.write(data)
     except PermissionError as exc:
         raise cannot_replace() from exc
+    finally:
+        os.close(fd)
+
+
+def _open_midi(path: Path) -> mido.MidiFile:
+    safe_save.restore(Path(path))
+    return mido.MidiFile(str(path))
 
 
 # Work bounds for the meter map: the events scanned here, and the bars built from them
@@ -524,7 +567,7 @@ def _bar_starts(meters: list[tuple[float, float]], end_beat: float) -> list[floa
 
 
 def inspect_midi(path: Path, bpm_override: float | None = None) -> dict[str, Any]:
-    mid = mido.MidiFile(str(path))
+    mid = _open_midi(path)
     doc = _read_events(mid)
     bpm = float(bpm_override) if bpm_override else doc.bpm
     bpb = beats_per_bar(doc.time_signature)
@@ -574,7 +617,9 @@ def inspect_midi(path: Path, bpm_override: float | None = None) -> dict[str, Any
 
     cc_nums = sorted({c.control for c in doc.controls if c.kind == "control_change" and c.control is not None})
     has_wheel = any(c.kind == "pitchwheel" for c in doc.controls)
+    warning = tempo_warning(doc, bar_starts=bar_starts)
     return {
+        **({"warnings": [warning]} if warning else {}),
         "file": str(path),
         "ticks_per_beat": doc.ticks_per_beat,
         "bpm": bpm,
@@ -766,12 +811,15 @@ def transpose_midi(
     to_bar: float | None = None,
     channel: int | None = None,
     include_drums: bool = False,
+    beats: tuple[float, float] | None = None,
 ) -> Path:
-    mid = mido.MidiFile(str(in_path))
+    mid = _open_midi(in_path)
     doc = _read_events(mid)
     bpb = beats_per_bar(doc.time_signature)
     start_b = from_bar * bpb if from_bar is not None else -1e9
     end_b = to_bar * bpb if to_bar is not None else 1e9
+    if beats is not None:
+        start_b, end_b = beats
     # Edit the original events so tempo changes, metadata and trailing silence
     # keep their exact tick positions. Match releases to onsets across bar cuts.
     for track in mid.tracks:
@@ -1147,6 +1195,7 @@ def quantize_midi(
     grid: float = 0.25,
     strength: float = 1.0,
     swing: float = 0.0,
+    beats: tuple[float, float] | None = None,
 ) -> Path:
     if grid <= 0:
         raise ValueError("grid must be > 0")
@@ -1155,6 +1204,9 @@ def quantize_midi(
     doc = read_midi(in_path)
     out_notes: list[Note] = []
     for n in doc.notes:
+        if beats is not None and not beats[0] <= n.start_beat < beats[1]:
+            out_notes.append(n)
+            continue
         step = round(n.start_beat / grid)
         target = step * grid
         if swing > 0 and (step % 2 == 1):
@@ -1171,6 +1223,7 @@ def humanize_midi(
     timing_beats: float = 0.015,
     vel_jitter: int = 8,
     seed: int = 42,
+    beats: tuple[float, float] | None = None,
 ) -> Path:
     rng = np.random.default_rng(seed)
     doc = read_midi(in_path)
@@ -1178,6 +1231,9 @@ def humanize_midi(
     for n in doc.notes:
         dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
         dv = int(rng.integers(-vel_jitter, vel_jitter + 1)) if vel_jitter > 0 else 0
+        if beats is not None and not beats[0] <= n.start_beat < beats[1]:
+            out_notes.append(n)
+            continue
         out_notes.append(
             Note(
                 start_beat=max(0.0, n.start_beat + dt),
@@ -1218,7 +1274,9 @@ def validate_midi(
         errors.append(
             f"{len(out_of_range)} note(s) outside {instrument} range {lo}..{hi}: {out_of_range[:5]}"
         )
+    warning = tempo_warning(doc)
     return {
+        **({"warnings": [warning]} if warning else {}),
         "valid": len(errors) == 0,
         "instrument": instrument,
         "range": [lo, hi],
@@ -1768,8 +1826,12 @@ def main(argv: list[str] | None = None) -> int:
         info = inspect_midi(args.input, args.bpm)
         print(json.dumps(info, indent=2))
     elif args.cmd == "from-json":
+        safe_save.restore(args.input)
         payload = json.loads(args.input.read_text(encoding="utf-8"))
         out = from_json(payload, args.output, bpm=args.bpm, tpb=args.tpb)
+        warning = tempo_warning(read_midi(out))
+        if warning:
+            print(warning, file=sys.stderr)
         print(out)
     elif args.cmd == "to-json":
         guard_output(args.output)

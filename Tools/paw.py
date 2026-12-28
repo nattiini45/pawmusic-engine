@@ -44,8 +44,16 @@ def main(argv: list[str] | None = None) -> int:
     if group not in GROUPS:
         raise SystemExit(f"Unknown command group {group!r}; choose from {sorted(GROUPS)}")
     target = TOOLS_DIR / GROUPS[group]
-    sys.argv = [str(target), *rest]
-    runpy.run_path(str(target), run_name="__main__")
+    import outputs
+
+    try:
+        notes = outputs.vet([group, *rest])
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    with outputs.one_step(notes):
+        sys.argv = [str(target), *rest]
+        runpy.run_path(str(target), run_name="__main__")
     return 0
 
 

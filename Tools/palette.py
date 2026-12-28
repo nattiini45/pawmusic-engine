@@ -7,7 +7,6 @@ from math import pi
 import numpy as np
 import soundfile as sf
 from guitar import n, scale
-from pedalboard import PeakFilter
 from rack import D, S, vst
 from scipy import ndimage, signal
 
@@ -94,7 +93,8 @@ def palette(seconds, bpm, chugs=(), hits=(), bass=(), pulses=(), pads=(), seed=3
     @lru_cache(60)
     def sample(f):
         a, s = sf.read(f, frames=4 * S, dtype="float32")
-        assert s == S
+        if s != S:
+            raise ValueError(f"The sample {Path(f).name} is not {S} Hz.")
         j = max(0, np.argmax(abs(a) > 0.048 * abs(a).max()) - 80)
         return a[j:] / np.std(a[j : j + 6000])
 
@@ -221,6 +221,8 @@ def palette(seconds, bpm, chugs=(), hits=(), bass=(), pulses=(), pads=(), seed=3
     hot = np.tanh(hot * 2.35)
     cab = signal.resample_poly(hot, 1, 2, axis=0).astype("f")
     cab = cut(cab, 82, 5900, 4)
+    from classic_fx import PeakFilter
+
     for f, d, q in [
         (123, 3.8, 1.3),
         (410, -3.6, 0.72),
